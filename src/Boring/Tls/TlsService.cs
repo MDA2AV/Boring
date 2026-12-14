@@ -1,0 +1,1574 @@
+using System.Collections.Concurrent;
+using System.Runtime.InteropServices;
+using System.Security.Cryptography;
+using Boring.Utils;
+
+namespace Boring.Tls;
+
+/// <summary>
+/// TLS termination for a server's connections, over one set of contexts every connection shares, so a session ticket one
+/// connection got resumes on any other. <see cref="AcceptAsync"/> drives the handshake through BoringSSL memory BIOs -
+/// handshake bytes ride the connection's ordinary reads and flushes, on the handler's thread - and hands back the
+/// <see cref="TlsSession"/> that carries the connection from there. By default BoringSSL owns both directions: the handler
+/// writes through <see cref="TlsSession.Write"/> or a <see cref="TlsConnectionDualPipe"/>. Kernel TLS is opt-in per
+/// direction (<see cref="TlsOptions.KernelTx"/> / <see cref="TlsOptions.KernelRx"/>), and the handoff happens here, right
+/// after the handshake.
+/// </summary>
+public sealed class TlsService : IDisposable
+{
+    private readonly GCHandle _alpnHandle;   // roots the ALPN wire bytes the select callback reads via its arg
+
+    // Everything about the certificates lives behind this one slot, and a rotation replaces it whole. The handle roots the
+    // slot so the servername callback can reach it through its arg.
+    private readonly CertificateSlot _slot;
+    private readonly GCHandle _slotHandle;
+
+    // What a rotation is NOT allowed to change, kept from the options the service started with.
+    private readonly TlsOptions _options;
+
+    // Serialises rotations against each other, and against the disposal. Readers never take it - they read one reference.
+    private readonly Lock _rotation = new();
+
+    /// <summary>
+    /// Handshakes still running, oldest first. A queue rather than a set because every entry gets the same timeout, so
+    /// insertion order IS deadline order and the sweep stops at the first entry that has not expired.
+    /// </summary>
+    private readonly ConcurrentQueue<PendingHandshake> _handshakes = new();
+    private readonly Timer? _sweep;
+    private int _sweeping;
+
+    private sealed class PendingHandshake
+    {
+        public TcpConnection? Conn;   // null once settled: behind a stalled entry it waits out the whole timeout
+        public long DeadlineMs;
+    }
+
+    // Identifies this server to BoringSSL's session cache. Any stable value works - what matters is that it is set at
+    // all, and that it does not change between the contexts of one service.
+    private static readonly byte[] SessionIdContext = "boring"u8.ToArray();
+
+    /// <summary>The one suite kTLS can derive kernel keys from; see <see cref="TlsOptions.KernelTx"/>.</summary>
+    private const string KernelTlsSuite = "TLS_AES_128_GCM_SHA256";
+
+    private static readonly int SslSessionIndex = BoringSsl.SSL_get_ex_new_index(0, 0, 0, 0, 0);
+
+    private TlsService(TlsOptions options, CertificateSlot slot, GCHandle slotHandle, GCHandle alpnHandle)
+    {
+        _options = options;
+        _slot = slot;
+        _slotHandle = slotHandle;
+        _alpnHandle = alpnHandle;
+        if (options.HandshakeTimeoutMs > 0)
+        {
+            _sweep = new Timer(static s => ((TlsService)s!).SweepHandshakes(), this, 250, 250);
+        }
+    }
+
+    /// <summary>
+    /// Builds the contexts and starts the service, for every connection of the server: call <see cref="AcceptAsync"/> from
+    /// a handler. Refuses options that contradict each other, a certificate that can't be loaded, and kTLS without the
+    /// kernel's tls module, here rather than at the first handshake.
+    /// </summary>
+    public static TlsService Start(TlsOptions options)
+    {
+        ArgumentNullException.ThrowIfNull(options);
+
+        // Scalars first, because the checks below reason about COMBINATIONS and a value outside its
+        // own domain makes that reasoning meaningless. Both of these resolve to something plausible
+        // rather than failing, which is the shape worth refusing: an undefined version maps to the
+        // TLS 1.2 floor through a not-Tls13 ternary, and a negative timeout disables the handshake
+        // sweep entirely because both readers guard on "> 0" - so the one bound on a peer that
+        // connects and then says nothing is silently off. No config binder validates an enum
+        // (Enum.Parse<TlsProtocolVersion>("3") succeeds), so neither value needs a cast to arrive.
+        if (!Enum.IsDefined(options.MinProtocolVersion))
+        {
+            throw new ArgumentException(
+                $"MinProtocolVersion is {(int)options.MinProtocolVersion}, which is not one of "
+                + "Default, Tls12 or Tls13. Name the floor you want rather than leaving it to be "
+                + "resolved.", nameof(options));
+        }
+
+        if (options.HandshakeTimeoutMs < 0)
+        {
+            throw new ArgumentException(
+                $"HandshakeTimeoutMs is {options.HandshakeTimeoutMs}. Zero disables the handshake "
+                + "sweep; a negative value would disable it too, which is worth saying rather than "
+                + "arriving at by accident.", nameof(options));
+        }
+
+        // RX alone cannot be programmed: it rides on the TCP_ULP the TX handoff attaches.
+        // Refuse loudly rather than silently serving the userspace path the caller opted out of.
+        if (options.KernelRx && !options.KernelTx)
+        {
+            throw new ArgumentException(
+                "KernelRx requires KernelTx: kTLS RX is programmed at the same handoff as TX. " +
+                "Set KernelTx = true as well, or drop KernelRx.", nameof(options));
+        }
+
+        // kTLS derives its keys from one specific suite over TLS 1.3, so it PINS both. A caller
+        // who also states a floor of 1.2, or a suite list of their own, has asked for two
+        // incompatible things - named here rather than resolved by whichever line runs last.
+        if (options.KernelTx && options.MinProtocolVersion == TlsProtocolVersion.Tls12)
+        {
+            throw new ArgumentException(
+                "KernelTx negotiates TLS 1.3 only, so MinProtocolVersion = Tls12 cannot hold. " +
+                "Drop one of the two.", nameof(options));
+        }
+
+        // kTLS derives its keys from exactly one suite, so a list that STATES that suite agrees
+        // with the mode rather than contradicting it - and stating the posture out loud is the
+        // thing this option exists for. Only a list that asks for something else is refused.
+        if (options.KernelTx && options.CipherSuites is not null
+            && options.CipherSuites.Trim() != KernelTlsSuite)
+        {
+            throw new ArgumentException(
+                $"KernelTx requires exactly {KernelTlsSuite} to derive kernel keys, so CipherSuites "
+                + $"cannot ask for anything else. Set it to \"{KernelTlsSuite}\", or drop one of the two.",
+                nameof(options));
+        }
+
+        // The kernel too: without its tls module every connection would finish its handshake and only then fail to
+        // program kTLS, with nothing said until the first client (#533).
+        if (options.KernelTx)
+        {
+            Ktls.EnsureAvailable();
+        }
+
+        // The certificate and key each come from exactly one place - a path or in-memory PEM.
+        // Neither set (possible now that the path is not `required`) and both set are refused.
+        TlsCertificate defaultCertificate = new()
+        {
+            CertificatePath = options.CertificatePath,
+            CertificatePem = options.CertificatePem,
+            KeyPath = options.KeyPath,
+            KeyPem = options.KeyPem,
+        };
+
+        // Client anchors are optional, but two sources for them is a mistake worth naming rather
+        // than resolving by precedence.
+        if (options.ClientCaPath is not null && options.ClientCaPem is not null)
+        {
+            throw new ArgumentException(
+                "At most one client CA source: set ClientCaPath or ClientCaPem, not both.", nameof(options));
+        }
+
+        // Requiring a certificate with nothing to validate it against would refuse every client
+        // that sends none and accept any that sends anything - the opposite of what it reads as.
+        if (options.RequireClientCertificate && options.ClientCaPath is null && options.ClientCaPem is null)
+        {
+            throw new ArgumentException(
+                "RequireClientCertificate needs trust anchors: set ClientCaPath or ClientCaPem.", nameof(options));
+        }
+
+        byte[] alpnWire = BuildAlpnWire(options.Alpn);
+        GCHandle alpnHandle = GCHandle.Alloc(alpnWire);
+
+        var slot = new CertificateSlot();
+        GCHandle slotHandle = GCHandle.Alloc(slot);
+
+        try
+        {
+            slot.Current = BuildCertificates(options, defaultCertificate, options.CertificatesByHost, alpnHandle, slotHandle);
+        }
+        catch
+        {
+            alpnHandle.Free();
+            slotHandle.Free();
+            throw;
+        }
+
+        return new TlsService(options, slot, slotHandle, alpnHandle);
+    }
+
+    /// <summary>
+    /// Lets go of the contexts, those a rotation replaced included, with the handles their callbacks read. Once the server
+    /// has stopped, so no handshake is running: one would read a freed handle. A session still open holds its own
+    /// reference, so its context goes with the last of them.
+    /// </summary>
+    public void Dispose()
+    {
+        _sweep?.Dispose();
+
+        lock (_rotation)
+        {
+            Certificates? set = _slot.Current;
+            if (set is null)
+            {
+                return;
+            }
+
+            _slot.Current = null;
+            for (; set is not null; set = set.Replaced)
+            {
+                Release(set.Default, set.ByHost);
+            }
+
+            _alpnHandle.Free();
+            _slotHandle.Free();
+        }
+    }
+
+    // Closes the connections that have been handshaking too long. On the timer's thread, which runs no handler: the
+    // connection's socket is cut, and the handshake's read wakes on the pool and fails.
+    private void SweepHandshakes()
+    {
+        if (Interlocked.Exchange(ref _sweeping, 1) != 0)
+        {
+            return;   // the last tick's sweep is still running
+        }
+
+        try
+        {
+            long now = Native.MonotonicMs;
+            while (_handshakes.TryPeek(out PendingHandshake? head))
+            {
+                TcpConnection? conn = Volatile.Read(ref head.Conn);
+                if (conn is not null && now < head.DeadlineMs)
+                {
+                    return;   // deadlines are in insertion order, so nothing behind this has expired
+                }
+
+                _handshakes.TryDequeue(out _);
+                conn?.TimeOut();
+            }
+        }
+        finally
+        {
+            Volatile.Write(ref _sweeping, 0);
+        }
+    }
+
+    /// <summary>The SNI names this service answers for, beside its default certificate.</summary>
+    public IReadOnlyCollection<string> ServerNames => _slot.Current?.ByHost?.Names ?? [];
+
+    /// <summary>
+    /// The certificates in force. Replaced whole rather than edited, so a handshake reads one
+    /// coherent set: the default it will answer with, and the alternatives it may pick from.
+    /// </summary>
+    private sealed class Certificates
+    {
+        public required nint Default { get; init; }
+        public required HostTable? ByHost { get; init; }
+
+        // The set this one replaced, which a handshake may still read until the service is disposed.
+        public Certificates? Replaced { get; set; }
+    }
+
+    /// <summary>
+    /// The one thing both the accept path and the servername callback read, so a rotation has a
+    /// single place to publish to and neither can see half of one.
+    /// </summary>
+    /// <remarks>
+    /// The handle rooting this never changes, which is what lets the callback keep the same arg for
+    /// the life of the service while the certificates behind it are replaced.
+    /// </remarks>
+    private sealed class CertificateSlot
+    {
+        private Certificates? _current;
+
+        // Null once the service is disposed.
+        public Certificates? Current
+        {
+            get => Volatile.Read(ref _current);
+            set => Volatile.Write(ref _current, value);
+        }
+    }
+
+    /// <summary>
+    /// The SNI table in the form the handshake reads it: names as the UTF-8 bytes they arrive as,
+    /// so choosing one costs a comparison and no allocation on the handshake's thread.
+    /// </summary>
+    /// <remarks>
+    /// Scanned linearly. A host serves a handful of names, and walking a few short byte strings
+    /// beats hashing one that would have to be decoded into a managed string first - which is the
+    /// allocation this shape exists to avoid.
+    /// </remarks>
+    private sealed class HostTable
+    {
+        public required byte[][] NamesUtf8 { get; init; }
+        public required nint[] Contexts { get; init; }
+        public required string[] Names { get; init; }
+
+        /// <summary>The context registered for this name, or 0. Case-insensitive, as DNS is.</summary>
+        public nint Find(ReadOnlySpan<byte> name)
+        {
+            for (int i = 0; i < NamesUtf8.Length; i++)
+            {
+                ReadOnlySpan<byte> candidate = NamesUtf8[i];
+
+                if (candidate.Length != name.Length)
+                {
+                    continue;
+                }
+
+                int j = 0;
+                while (j < name.Length && candidate[j] == Lower(name[j]))
+                {
+                    j++;
+                }
+
+                if (j == name.Length)
+                {
+                    return Contexts[i];
+                }
+            }
+
+            return 0;
+        }
+
+        // ASCII, which is all a DNS name can hold that has a case at all - the names were folded
+        // the same way when the table was built.
+        internal static byte Lower(byte c) => (byte)(c is >= (byte)'A' and <= (byte)'Z' ? c - 'A' + 'a' : c);
+    }
+
+    /// <summary>A configured name in the form the matcher compares: UTF-8, ASCII-lowercased.</summary>
+    private static byte[] Fold(string host)
+    {
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(host);
+
+        for (int i = 0; i < bytes.Length; i++)
+        {
+            bytes[i] = HostTable.Lower(bytes[i]);
+        }
+
+        return bytes;
+    }
+
+    /// <summary>
+    /// Replaces the certificates this service serves, on a running server. New connections are
+    /// answered with them from the next handshake; connections already established keep the
+    /// certificate they were given, which is what they authenticated.
+    /// </summary>
+    /// <param name="defaultCertificate">
+    /// The certificate for a client that sends no name, or asks for one not in
+    /// <paramref name="certificatesByHost"/>.
+    /// </param>
+    /// <param name="certificatesByHost">The certificates chosen by name, or null for none.</param>
+    /// <remarks>
+    /// What renewal needs: an ACME client rewrites its PEM every couple of months, and without this
+    /// the only way to serve the new one is to restart. The protocol floor, ALPN and kTLS are what
+    /// the service started with and cannot be changed here, since those decide how a connection
+    /// behaves rather than which certificate it is shown.
+    ///
+    /// One thing DOES follow the disk, and it is worth knowing before automating this. Client trust
+    /// anchors given as <see cref="TlsOptions.ClientCaPath"/> are re-read from that path on every
+    /// rotation, so an edit to the CA bundle takes effect at the next renewal rather than at the
+    /// next restart - revoking an issuer that way is possible, and so is widening who may connect
+    /// without meaning to. It reads from the path deliberately: the alternative is holding the
+    /// bundle from startup, which would also drop the issuer list sent in the CertificateRequest
+    /// and so break clients that hold several certificates and pick by it. Anchors given as
+    /// <see cref="TlsOptions.ClientCaPem"/> are data, and do not move.
+    ///
+    /// Everything is built before anything is published, so a bad path or an unreadable key throws
+    /// and LEAVES THE SERVICE SERVING WHAT IT WAS. A failed rotation is a server that kept working.
+    ///
+    /// Call it from anywhere; it takes a lock against other rotations, and the handshake path never
+    /// does. Each read of the certificates is one reference load, so no handshake sees half a set.
+    /// A connection that is already running when a rotation lands can still take its default from
+    /// the old set and a named certificate from the new one, since it reads them at two different
+    /// moments - harmless, because every set is built from the same options and differs only in
+    /// certificate material, which is exactly why this method is not allowed to change anything else.
+    ///
+    /// The contexts it replaces are kept, not freed. A handshake may be between reading the table
+    /// and using what it found, and BoringSSL gives no way to wait that out - so they are retained
+    /// until the service is disposed, with the ones in force. A rotation is an operational
+    /// event, not a hot path; rotating a handful of names a few times a year costs kilobytes.
+    /// </remarks>
+    public void ReplaceCertificates(TlsCertificate defaultCertificate,
+        IReadOnlyDictionary<string, TlsCertificate>? certificatesByHost = null)
+    {
+        ArgumentNullException.ThrowIfNull(defaultCertificate);
+
+        lock (_rotation)
+        {
+            Certificates? current = _slot.Current;
+            ObjectDisposedException.ThrowIf(current is null, this);
+
+            Certificates next = BuildCertificates(_options, defaultCertificate, certificatesByHost, _alpnHandle, _slotHandle);
+            next.Replaced = current;
+            _slot.Current = next;
+        }
+    }
+
+    /// <summary>
+    /// One coherent set of contexts: the default, the alternatives by name, and the servername
+    /// callback wired to the slot when there are any.
+    /// </summary>
+    /// <remarks>
+    /// Used to start the service and to rotate it, so a rotated context is built exactly the way
+    /// the first one was - the parity between the two paths is not something to maintain twice.
+    /// </remarks>
+    private static Certificates BuildCertificates(TlsOptions options, TlsCertificate defaultCertificate,
+        IReadOnlyDictionary<string, TlsCertificate>? certificatesByHost, GCHandle alpnHandle, GCHandle slotHandle)
+    {
+        RequireOneSourceEach(defaultCertificate, "");
+
+        nint ctx = 0;
+        HostTable? byHost = null;
+
+        try
+        {
+            ctx = NewContext(options, defaultCertificate, "", alpnHandle);
+
+            byHost = BuildHostContexts(options, certificatesByHost, alpnHandle);
+
+            if (byHost is not null)
+            {
+                unsafe
+                {
+                    // Checked, because the failure is silent otherwise: an unregistered callback means
+                    // every name is answered with the default certificate, which looks like a working
+                    // server serving the wrong certificate rather than one that failed to start.
+                    delegate* unmanaged<nint, nint, nint, int> servername = &ServerNameCallback;
+
+                    if (BoringSsl.SSL_CTX_set_tlsext_servername_callback(ctx, (nint)servername) != 1 ||
+                        BoringSsl.SSL_CTX_set_tlsext_servername_arg(ctx, GCHandle.ToIntPtr(slotHandle)) != 1)
+                    {
+                        throw new IOException($"could not install the SNI callback: {BoringSsl.LastError()}");
+                    }
+                }
+            }
+        }
+        catch
+        {
+            // Nothing here was ever published, so nothing can hold a reference to it and freeing is
+            // safe - unlike the contexts a rotation REPLACES, which are deliberately kept. Without
+            // this a renewal retried against a half-written PEM leaks a certificate and key per
+            // attempt, for as long as it keeps retrying.
+            Release(ctx, byHost);
+            throw;
+        }
+
+        return new Certificates { Default = ctx, ByHost = byHost };
+    }
+
+    /// <summary>Drops contexts that were built and never published.</summary>
+    private static void Release(nint ctx, HostTable? byHost)
+    {
+        if (ctx != 0)
+        {
+            BoringSsl.SSL_CTX_free(ctx);
+        }
+
+        foreach (nint hostCtx in byHost?.Contexts ?? [])
+        {
+            BoringSsl.SSL_CTX_free(hostCtx);
+        }
+    }
+
+    /// <summary>
+    /// One BoringSSL context per SNI name, built here so that selecting one at handshake time is a
+    /// lookup and nothing more. Null when no alternatives were configured.
+    /// </summary>
+    /// <remarks>
+    /// Swapping to one of these changes the certificate and nothing else, but NOT because every
+    /// setting is repeated here - the two halves are worth telling apart, because only one of them
+    /// is load-bearing:
+    ///
+    /// Settings BoringSSL copies into the SSL when it is created, from the DEFAULT context, and never
+    /// re-reads: the verify mode, SSL_OP_* options, min/max protocol version, and the ticket count.
+    /// A swap cannot touch these, so a host context cannot weaken them - it is why SNI cannot be
+    /// used to escape mutual TLS or the kTLS protocol floor. Setting them below is inert.
+    ///
+    /// Settings a host context therefore has to carry itself, because BoringSSL takes them from it:
+    /// the client trust anchors and CA list, and the ALPN and keylog callbacks, each read back off
+    /// the context after the swap - and EVERYTHING IN ITS CERT, which the swap duplicates wholesale
+    /// over the connection's own. That is the certificate and key, and with them the security
+    /// level, the signature-algorithm lists, and the certificate callback. Omitting any of these
+    /// changes how the connection behaves: dropping the anchors would fail every mutual-TLS client
+    /// of a named host, and a security level or sigalg list configured only on the default would be
+    /// silently reset to BoringSSL's own for every named one.
+    ///
+    /// That split is the invariant to preserve: anything added to the default context in future
+    /// belongs in the second group unless it is known to be in the first.
+    ///
+    /// One thing neither group covers, because the swap cannot reach it: the session cache and the
+    /// ticket keys, which come from the context the connection was CREATED from. Every host shares
+    /// the default's, so a resumption ticket is not bound to the name it was issued under. Harmless
+    /// while every host is verified alike - no certificate is sent on a resumption at all, and
+    /// clients key their own caches by name - but it is the thing to close before any per-host
+    /// policy is added here, and per-host session id contexts are NOT the way to close it: the
+    /// ticket is accepted while parsing extensions, before this callback runs at all.
+    ///
+    /// A name is stored lowercase: SNI is a DNS name and DNS is case-insensitive, and a client
+    /// asking for EXAMPLE.COM means the same host as one asking for example.com.
+    /// </remarks>
+    private static HostTable? BuildHostContexts(TlsOptions options,
+        IReadOnlyDictionary<string, TlsCertificate>? certificatesByHost, GCHandle alpnHandle)
+    {
+        if (certificatesByHost is not { Count: > 0 } certificates)
+        {
+            return null;
+        }
+
+        var names = new string[certificates.Count];
+        var namesUtf8 = new byte[certificates.Count][];
+        var contexts = new nint[certificates.Count];
+        int next = 0;
+
+        try
+        {
+        foreach ((string host, TlsCertificate certificate) in certificates)
+        {
+            if (string.IsNullOrWhiteSpace(host))
+            {
+                throw new ArgumentException("A blank host cannot be asked for by SNI.");
+            }
+
+            RequireServableHost(host);
+
+            RequireOneSourceEach(certificate, $" for '{host}'");
+
+            // Folded the SAME way the handshake folds the name it receives - ASCII only. Using
+            // ToLowerInvariant here instead would fold letters the matcher does not (a Unicode
+            // uppercase, the Kelvin sign), and the entry would sit in the table unreachable.
+            //
+            // Checked before a context is built rather than after, so a rejected entry has not
+            // already allocated one that nothing will ever free.
+            byte[] folded = Fold(host);
+
+            for (int i = 0; i < next; i++)
+            {
+                if (namesUtf8[i].AsSpan().SequenceEqual(folded))
+                {
+                    throw new ArgumentException(
+                        $"Two certificates for the same host '{names[i]}': names are matched " +
+                        "case-insensitively, so only the first would ever be served.");
+                }
+            }
+
+            nint hostCtx = NewContext(options, certificate, $" for '{host}'", alpnHandle);
+
+            names[next] = System.Text.Encoding.UTF8.GetString(folded);
+            namesUtf8[next] = folded;
+            contexts[next] = hostCtx;
+            next++;
+        }
+
+        }
+        catch
+        {
+            // The entries built before the bad one. Unpublished, so nothing holds them - and a
+            // rotation that throws half way through a table would otherwise leak every context it
+            // had already built.
+            for (int i = 0; i < next; i++)
+            {
+                BoringSsl.SSL_CTX_free(contexts[i]);
+            }
+
+            throw;
+        }
+
+        return new HostTable { Names = names, NamesUtf8 = namesUtf8, Contexts = contexts };
+    }
+
+    /// <summary>
+    /// One configured BoringSSL context. The default certificate and every SNI alternative are built
+    /// HERE and nowhere else.
+    /// </summary>
+    /// <remarks>
+    /// That is the point of the method rather than a tidiness argument. A per-host context has to
+    /// carry everything BoringSSL reads back off the context after a handshake swaps to it, and the
+    /// two were previously configured by two pieces of code that had to be kept in step by hand -
+    /// so a setting added to one and forgotten on the other would apply to clients that sent no
+    /// name and silently not to clients that did. Built from one body, they cannot drift.
+    ///
+    /// <paramref name="what"/> names the offender in any error - empty for the default certificate,
+    /// " for 'host'" for an alternative.
+    /// </remarks>
+    private static nint NewContext(TlsOptions options, TlsCertificate certificate, string what, GCHandle alpnHandle)
+    {
+        nint ctx = BoringSsl.SSL_CTX_new(BoringSsl.TLS_server_method());
+        if (ctx == 0)
+        {
+            throw new IOException($"SSL_CTX_new{what}: {BoringSsl.LastError()}");
+        }
+
+        try
+        {
+            Configure(ctx, options, certificate, what, alpnHandle);
+        }
+        catch
+        {
+            // The context is this method's to release until it returns one. A caller cannot do it:
+            // the assignment it would free through never happened, which is exactly how a renewal
+            // retried against a half-written PEM leaked a certificate and key per attempt.
+            BoringSsl.SSL_CTX_free(ctx);
+            throw;
+        }
+
+        return ctx;
+    }
+
+    /// <summary>Everything a context needs beyond existing. Separate so the allocation above has
+    /// exactly one owner and one release path.</summary>
+    private static void Configure(nint ctx, TlsOptions options, TlsCertificate certificate, string what, GCHandle alpnHandle)
+    {
+        // Before any key is read. TlsOptions has no passphrase, so the only correct answer is that
+        // none is available: an encrypted key gets the ordinary refusal every other unusable key
+        // gets, whatever the library's default callback would have tried (OpenSSL's read the
+        // terminal, which made Start - or a rotation thread - block on a prompt).
+        unsafe
+        {
+            delegate* unmanaged<nint, int, int, nint, int> refuse = &NoPassphrase;
+            BoringSsl.SSL_CTX_set_default_passwd_cb(ctx, (nint)refuse);
+        }
+
+        // No renegotiation to refuse: a BoringSSL server never renegotiates.
+
+        // Caller-stated posture first; the kTLS block below then pins what it must, and Start has
+        // already refused the combinations where the two would disagree.
+        if (options.MinProtocolVersion != TlsProtocolVersion.Default)
+        {
+            ushort floor = options.MinProtocolVersion == TlsProtocolVersion.Tls13
+                ? BoringSsl.TLS1_3_VERSION
+                : BoringSsl.TLS1_2_VERSION;
+
+            if (BoringSsl.SSL_CTX_set_min_proto_version(ctx, floor) != 1)
+            {
+                throw new IOException($"set_min_proto_version{what}: {BoringSsl.LastError()}");
+            }
+        }
+
+        if (options.CipherSuites is { } suites)
+        {
+            // Every name has to be a TLS 1.3 suite this BoringSSL implements, so a typo or a TLS 1.2
+            // name fails here rather than at the first handshake. Empty is refused as well: BoringSSL
+            // reads an empty list as its built-in order, which is what null already means.
+            string[] names = suites.Split(':', StringSplitOptions.RemoveEmptyEntries | StringSplitOptions.TrimEntries);
+            if (names.Length == 0)
+            {
+                throw new IOException(
+                    $"CipherSuites{what} is empty, which disables every TLS 1.3 suite. Leave it null for the default.");
+            }
+
+            ushort[] ids = new ushort[names.Length];
+            for (int i = 0; i < names.Length; i++)
+            {
+                ids[i] = BoringSsl.Tls13SuiteId(names[i]) ?? throw new IOException(
+                    $"CipherSuites{what}: '{names[i]}' is not a TLS 1.3 suite BoringSSL implements; "
+                    + "TLS 1.2 ciphers go in CipherList.");
+            }
+
+            unsafe
+            {
+                fixed (ushort* p = ids)
+                {
+                    if (BoringSsl.SSL_CTX_set1_tls13_ciphers(ctx, p, null, (nuint)ids.Length) != 1)
+                    {
+                        throw new IOException($"set1_tls13_ciphers{what}: {BoringSsl.LastError()}");
+                    }
+                }
+            }
+        }
+
+        // Empty is not "no restriction" - it is a list nothing matches, which would fail every
+        // TLS 1.2 handshake at the point of use rather than here.
+        if (options.CipherList is { } ciphers && BoringSsl.SSL_CTX_set_cipher_list(ctx, ciphers) != 1)
+        {
+            throw new IOException($"set_cipher_list{what}: {BoringSsl.LastError()}");
+        }
+
+        // A stated list is documented as being in preference order. A TLS 1.3 list set above always
+        // is; for TLS 1.2 the default lets the CLIENT's order win, so without this the operator's
+        // order was decoration. Set only when they actually stated one: with no list configured the
+        // default order is BoringSSL's to choose.
+        if (options.CipherSuites is not null || options.CipherList is not null)
+        {
+            BoringSsl.SSL_CTX_set_options(ctx, BoringSsl.SSL_OP_CIPHER_SERVER_PREFERENCE);
+        }
+
+        // The kTLS constraints are the kernel path's, not TLS's - so they apply only when the
+        // kernel path was asked for. The default keeps BoringSSL's own defaults: TLS 1.2 and 1.3,
+        // any ciphersuite, session tickets on. This is the table in TlsOptions.KernelTx made true.
+        if (options.KernelTx)
+        {
+            // TLS 1.3 only, one suite: kTLS needs AES-128-GCM keys and a known layout.
+            unsafe
+            {
+                ushort aes128Gcm = BoringSsl.TLS_AES_128_GCM_SHA256;
+                if (BoringSsl.SSL_CTX_set_min_proto_version(ctx, BoringSsl.TLS1_3_VERSION) != 1 ||
+                    BoringSsl.SSL_CTX_set_max_proto_version(ctx, BoringSsl.TLS1_3_VERSION) != 1 ||
+                    BoringSsl.SSL_CTX_set1_tls13_ciphers(ctx, &aes128Gcm, null, 1) != 1)
+                {
+                    throw new IOException($"kTLS posture{what}: {BoringSsl.LastError()}");
+                }
+            }
+
+            // No session tickets: they would consume record sequence numbers after the
+            // handshake and break the kTLS handoff (which programs the record sequence).
+            BoringSsl.SSL_CTX_set_num_tickets(ctx, 0);
+        }
+
+        LoadCertificate(ctx, certificate, what);
+        ConfigureClientVerification(ctx, options);
+
+        // Scope sessions to this server, so a ticket another server issued is not resumed here.
+        // Constant per process: every context of this service must accept the others' tickets, or a
+        // rotation would invalidate every outstanding session.
+        unsafe
+        {
+            fixed (byte* id = SessionIdContext)
+            {
+                if (BoringSsl.SSL_CTX_set_session_id_context(ctx, id, (nuint)SessionIdContext.Length) != 1)
+                {
+                    throw new IOException($"could not set the session id context{what}: {BoringSsl.LastError()}");
+                }
+            }
+        }
+
+        unsafe
+        {
+            // Only the kernel path consumes these, so it is registered where it is used rather than
+            // on every context. (KernelRx is refused without KernelTx, so this covers both.)
+            if (options.KernelTx)
+            {
+                delegate* unmanaged<nint, nint, void> keylog = &KeylogCallback;
+                BoringSsl.SSL_CTX_set_keylog_callback(ctx, (nint)keylog);
+            }
+
+            // ALPN is settled against whichever context the handshake ends on, so every context
+            // needs the callback - reading the same wire bytes through the same handle.
+            delegate* unmanaged<nint, nint, nint, nint, uint, nint, int> alpn = &AlpnSelectCallback;
+            BoringSsl.SSL_CTX_set_alpn_select_cb(ctx, (nint)alpn, GCHandle.ToIntPtr(alpnHandle));
+        }
+    }
+
+    /// <summary>
+    /// Refuses, naming it, a host no client can ask for. The table is matched exactly, so the entry
+    /// would cost a context, be reported in <see cref="ServerNames"/>, and never be served.
+    /// </summary>
+    private static void RequireServableHost(string host)
+    {
+        string? why = host switch
+        {
+            _ when host.Contains('*')
+                => "a wildcard is matched as text, not as a pattern - register each name the certificate covers",
+            _ when System.Net.IPAddress.TryParse(host, out _)
+                => "an IP address is not a legal SNI value (RFC 6066 3.1)",
+            _ when !System.Text.Ascii.IsValid(host)
+                => "a non-ASCII name is never sent - register it in its A-label (xn--) form",
+            { Length: > 255 }
+                => "a name over 255 bytes is longer than any DNS name",
+            _ => null,
+        };
+
+        if (why is not null)
+        {
+            throw new ArgumentException($"The host '{host}' cannot be asked for by SNI: {why}.");
+        }
+    }
+
+    /// <summary>
+    /// Exactly one source for the certificate and exactly one for the key. Neither set is as wrong
+    /// as both: one is an entry nobody finished, the other two answers to one question.
+    /// </summary>
+    private static void RequireOneSourceEach(TlsCertificate certificate, string what)
+    {
+        if ((certificate.CertificatePath is null) == (certificate.CertificatePem is null))
+        {
+            throw new ArgumentException(
+                $"Exactly one certificate source{what}: set CertificatePath or CertificatePem.");
+        }
+
+        if ((certificate.KeyPath is null) == (certificate.KeyPem is null))
+        {
+            throw new ArgumentException(
+                $"Exactly one key source{what}: set KeyPath or KeyPem.");
+        }
+    }
+
+    /// <summary>
+    /// Picks the certificate for the name the client asked for, mid-handshake.
+    /// </summary>
+    /// <remarks>
+    /// An unknown name, or none at all, leaves the default context in place and the handshake
+    /// continues - the client then decides whether the certificate it got will do. Aborting here
+    /// instead would break every client reaching this server by address or by an alias nobody
+    /// listed, and would report it as a dead connection rather than a certificate mismatch.
+    ///
+    /// A name that WAS matched returns OK, and any other outcome returns NOACK. The difference is
+    /// what the server says about it: OK acknowledges the extension, so BoringSSL echoes the name
+    /// back and records it on the session. Acknowledging a name this server does not hold would be
+    /// claiming one it cannot serve (RFC 6066 3), and would file the client's own string against
+    /// the session. NOACK declines the extension WITHOUT failing the handshake, which is exactly
+    /// the "answer with the default" behaviour above.
+    ///
+    /// Runs on the handshake's thread. The lookup allocates nothing: the name is compared as UTF-8
+    /// bytes already in native memory, against a table built when the service started.
+    /// </remarks>
+    /// <summary>
+    /// "There is no passphrase." Zero written bytes fails the key load with an ordinary error.
+    /// BoringSSL's default callback never prompts either; this states the answer rather than
+    /// relying on that.
+    /// </summary>
+    [UnmanagedCallersOnly]
+    private static int NoPassphrase(nint buf, int size, int rwflag, nint userdata) => 0;
+
+    [UnmanagedCallersOnly]
+    private static unsafe int ServerNameCallback(nint ssl, nint alert, nint arg)
+    {
+        try
+        {
+            // Read once, through the slot, so a rotation replacing the table mid-handshake is
+            // either wholly before this read or wholly after it.
+            if (arg == 0 || GCHandle.FromIntPtr(arg).Target is not CertificateSlot slot
+                || slot.Current?.ByHost is not { } byHost)
+            {
+                return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+            }
+
+            nint namePtr = BoringSsl.SSL_get_servername(ssl, BoringSsl.TLSEXT_NAMETYPE_host_name);
+            if (namePtr == 0)
+            {
+                // No SNI extension. The default certificate is the answer, which is what it is for.
+                return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+            }
+
+            // BoringSSL's own copy of the name, NUL-terminated and valid for this handshake - read
+            // where it lies rather than decoded into a string only to be thrown away. BoringSSL has
+            // already refused an over-long name and one carrying a NUL, so the span is bounded.
+            nint hostCtx = byHost.Find(MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)namePtr));
+
+            if (hostCtx == 0)
+            {
+                return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+            }
+
+            // Fails only when the certificate cannot be duplicated, and the default context is
+            // still a working answer - but then this name was NOT the one being served, so it must
+            // not be acknowledged as though it were.
+            if (BoringSsl.SSL_set_SSL_CTX(ssl, hostCtx) == 0)
+            {
+                return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+            }
+        }
+        catch
+        {
+            // A throw here would cross native frames. The default certificate is a working answer,
+            // so failing to select a better one is not a reason to lose the connection.
+            return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+        }
+
+        return BoringSsl.SSL_TLSEXT_ERR_OK;
+    }
+
+    /// <summary>
+    /// Client-certificate verification. Does nothing unless anchors are configured, so the
+    /// handshake for everyone else is byte-for-byte what it was.
+    /// </summary>
+    /// <remarks>
+    /// This is a property of the SSL_CTX and therefore of the port: TLS settles client
+    /// authentication during the handshake, and while TLS 1.3 has post-handshake authentication,
+    /// nothing here uses it. A route that wants to authenticate reads
+    /// <see cref="TlsSession.PeerSubject"/> from a handshake that already happened.
+    ///
+    /// Orthogonal to kTLS. The certificate is exchanged and validated during the handshake, which
+    /// BoringSSL performs either way - the kernel only takes over record crypto afterwards - so this
+    /// composes with <see cref="TlsOptions.KernelTx"/> and <see cref="TlsOptions.KernelRx"/>
+    /// unchanged.
+    /// </remarks>
+    private static unsafe void ConfigureClientVerification(nint ctx, TlsOptions options)
+    {
+        if (options.ClientCaPath is null && options.ClientCaPem is null)
+        {
+            return;
+        }
+
+        if (options.ClientCaPath is not null && ReadAfterBom(options.ClientCaPath) is { } bundle)
+        {
+            // BoringSSL's file loader does not skip a UTF-8 BOM, so the bundle goes in without it.
+            AddTrustAnchorsPem(ctx, System.Text.Encoding.UTF8.GetString(bundle),
+                $"client CA '{options.ClientCaPath}'");
+        }
+        else if (options.ClientCaPath is not null)
+        {
+            if (BoringSsl.SSL_CTX_load_verify_locations(ctx, options.ClientCaPath, null) != 1)
+            {
+                throw new IOException(
+                    $"could not load client CA '{options.ClientCaPath}': {BoringSsl.LastError()}");
+            }
+
+            // Tell the client which issuers we accept. Failure here is not fatal - it costs the
+            // hint, not the verification - so a CA file BoringSSL can trust but not enumerate still
+            // works for a client with a single certificate.
+            nint names = BoringSsl.SSL_load_client_CA_file(options.ClientCaPath);
+            if (names != 0)
+            {
+                BoringSsl.SSL_CTX_set_client_CA_list(ctx, names);
+            }
+            else
+            {
+                BoringSsl.ERR_clear_error();
+            }
+        }
+        else
+        {
+            AddTrustAnchorsPem(ctx, options.ClientCaPem!, "ClientCaPem");
+        }
+
+        int mode = BoringSsl.SSL_VERIFY_PEER;
+        if (options.RequireClientCertificate)
+        {
+            mode |= BoringSsl.SSL_VERIFY_FAIL_IF_NO_PEER_CERT;
+        }
+
+        // No callback: a chain that does not validate fails the handshake. There is no prompt to
+        // fall back to and no partial trust worth inventing.
+        BoringSsl.SSL_CTX_set_verify(ctx, mode, 0);
+    }
+
+    // Trust anchors from PEM text, added straight to the context's store - the in-memory mirror of
+    // load_verify_locations, for hosts that carry a CA bundle as data rather than as a file.
+    private static unsafe void AddTrustAnchorsPem(nint ctx, string pem, string source)
+    {
+        nint store = BoringSsl.SSL_CTX_get_cert_store(ctx);
+        if (store == 0)
+        {
+            throw new IOException($"SSL_CTX_get_cert_store: {BoringSsl.LastError()}");
+        }
+
+        // UTF-8, minus any leading byte-order mark: BoringSSL's reader does not skip one.
+        byte[] bytes = System.Text.Encoding.UTF8.GetBytes(pem.TrimStart('\uFEFF'));
+        int added = 0;
+
+        fixed (byte* p = bytes)
+        {
+            nint bio = BoringSsl.BIO_new_mem_buf(p, bytes.Length);
+            if (bio == 0)
+            {
+                throw new IOException($"BIO_new_mem_buf: {BoringSsl.LastError()}");
+            }
+
+            try
+            {
+                while (true)
+                {
+                    nint cert = BoringSsl.PEM_read_bio_X509_AUX(bio, 0, 0, 0);
+                    if (cert == 0)
+                    {
+                        // Exhausted, or stopped on a malformed block. Only the first is an end of
+                        // bundle: stopping early on the second would trust the anchors BEFORE the
+                        // bad block and silently drop everything after it, so clients issued by a
+                        // later anchor are refused with nothing said server-side. The file route
+                        // refuses such a bundle outright, and TlsOptions documents the two sources
+                        // as equivalent.
+                        if (!BoringSsl.ErrorIsEndOfPem())
+                        {
+                            throw new IOException(
+                                $"{source} is malformed after {added} usable certificate(s); "
+                                + "the rest of the bundle would have been ignored.");
+                        }
+
+                        break;
+                    }
+
+                    int ok = BoringSsl.X509_STORE_add_cert(store, cert);
+
+                    // Same issuer hint the file route sends. Without it a client holding several
+                    // certificates has nothing to choose by and offers whichever comes first, so
+                    // the two anchor sources would accept different populations of client - which
+                    // is not something the choice between a path and PEM text should decide.
+                    // Not fatal on failure: it costs the hint, not the verification.
+                    if (ok == 1 && !Hinted(ctx, cert) && BoringSsl.SSL_CTX_add_client_CA(ctx, cert) != 1)
+                    {
+                        BoringSsl.ERR_clear_error();
+                    }
+
+                    BoringSsl.X509_free(cert);   // the store and the CA list took their own references
+
+                    if (ok != 1)
+                    {
+                        throw new IOException($"X509_STORE_add_cert: {BoringSsl.LastError()}");
+                    }
+                    added++;
+                }
+            }
+            finally
+            {
+                BoringSsl.BIO_free(bio);
+            }
+        }
+
+        // Running off the end of the last certificate leaves a "no start line" error behind.
+        BoringSsl.ERR_clear_error();
+
+        if (added == 0)
+        {
+            throw new IOException($"{source} contained no certificates.");
+        }
+    }
+
+    // Whether the hint already names this certificate's subject: the file route's loader sends
+    // each name once, so a bundle that repeats an anchor must not grow the CertificateRequest here.
+    private static bool Hinted(nint ctx, nint cert)
+    {
+        nint names = BoringSsl.SSL_CTX_get_client_CA_list(ctx);
+        nint subject = BoringSsl.X509_get_subject_name(cert);
+
+        nint name;
+        for (nuint i = 0; (name = BoringSsl.OPENSSL_sk_value(names, i)) != 0; i++)
+        {
+            if (BoringSsl.X509_NAME_cmp(name, subject) == 0)
+            {
+                return true;
+            }
+        }
+
+        return false;
+    }
+
+    // Certificate and key, from whichever source the caller carries. The file route is BoringSSL's
+    // own loaders; the in-memory route reads the same PEM through a memory BIO. Which of the two
+    // is set was settled by RequireOneSourceEach before any context existed.
+    private static void LoadCertificate(nint ctx, TlsCertificate certificate, string what)
+    {
+        if (certificate.CertificatePath is { } certificatePath)
+        {
+            // BoringSSL's PEM reader, unlike OpenSSL's, does not skip a UTF-8 BOM: such a file goes
+            // through the in-memory route with the mark removed.
+            if (ReadAfterBom(certificatePath) is { } text)
+            {
+                LoadCertificatePem(ctx, text, $"certificate{what} '{certificatePath}'");
+            }
+            else if (BoringSsl.SSL_CTX_use_certificate_chain_file(ctx, certificatePath) != 1)
+            {
+                throw new IOException($"certificate{what} '{certificatePath}': {BoringSsl.LastError()}");
+            }
+        }
+        else
+        {
+            LoadCertificatePem(ctx, System.Text.Encoding.ASCII.GetBytes(certificate.CertificatePem!), "CertificatePem");
+        }
+
+        if (certificate.KeyPath is { } keyPath)
+        {
+            if (ReadAfterBom(keyPath) is { } text)
+            {
+                try
+                {
+                    LoadKeyPem(ctx, text, $"private key{what} '{keyPath}'", what);
+                }
+                finally
+                {
+                    System.Security.Cryptography.CryptographicOperations.ZeroMemory(text);
+                }
+            }
+            else if (BoringSsl.SSL_CTX_use_PrivateKey_file(ctx, keyPath, BoringSsl.SSL_FILETYPE_PEM) != 1)
+            {
+                throw BoringSsl.ErrorIsKeyMismatch()
+                    ? PairMismatch(what)
+                    : new IOException($"private key{what} '{keyPath}': {BoringSsl.LastError()}");
+            }
+        }
+        else
+        {
+            LoadKeyPem(ctx, System.Text.Encoding.ASCII.GetBytes(certificate.KeyPem!), "KeyPem", what);
+        }
+
+        // The pair is checked explicitly rather than trusting the key load to notice a mismatch:
+        // whether it does depends on the library and the key types (OpenSSL put an EC key next to
+        // an RSA certificate without complaint, and every handshake then failed with no shared
+        // cipher). That is the shape of an operator moving a server from RSA to EC and updating one
+        // of the two files.
+        if (BoringSsl.SSL_CTX_check_private_key(ctx) != 1)
+        {
+            throw PairMismatch(what);
+        }
+    }
+
+    private static IOException PairMismatch(string what)
+    {
+        BoringSsl.ERR_clear_error();
+        return new IOException(
+            $"the certificate and private key{what} do not go together - the key is not the one the "
+            + "certificate was issued for.");
+    }
+
+    /// <summary>
+    /// The file's bytes after a leading UTF-8 BOM, or null when it has none - or cannot be read, so
+    /// that BoringSSL's own loader reports the file as it reports every other unusable one.
+    /// </summary>
+    private static byte[]? ReadAfterBom(string path)
+    {
+        try
+        {
+            using FileStream file = File.OpenRead(path);
+            Span<byte> head = stackalloc byte[3];
+            if (file.ReadAtLeast(head, 3, throwOnEndOfStream: false) < 3 || !head.SequenceEqual(Utf8Bom))
+            {
+                return null;
+            }
+            byte[] rest = new byte[file.Length - 3];
+            file.ReadExactly(rest);
+            return rest;
+        }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException)
+        {
+            return null;
+        }
+    }
+
+    private static ReadOnlySpan<byte> Utf8Bom => [0xEF, 0xBB, 0xBF];
+
+    private static unsafe void LoadCertificatePem(nint ctx, byte[] bytes, string source)
+    {
+        fixed (byte* p = bytes)
+        {
+            // The memory BIO reads the pinned buffer in place, so the fixed block spans every read.
+            nint bio = BoringSsl.BIO_new_mem_buf(p, bytes.Length);
+            if (bio == 0)
+            {
+                throw new IOException($"{source}: {BoringSsl.LastError()}");
+            }
+
+            try
+            {
+                // First PEM block is the leaf; use_certificate takes its own reference.
+                nint leaf = BoringSsl.PEM_read_bio_X509(bio, 0, 0, 0);
+                if (leaf == 0)
+                {
+                    throw new IOException($"{source} carries no certificate: {BoringSsl.LastError()}");
+                }
+                int ok = BoringSsl.SSL_CTX_use_certificate(ctx, leaf);
+                BoringSsl.X509_free(leaf);
+                if (ok != 1)
+                {
+                    throw new IOException($"{source}: {BoringSsl.LastError()}");
+                }
+
+                // Any further blocks are the chain, closest-to-leaf first, exactly as in a chain
+                // file. add_extra_chain_cert takes ownership on success, so no free there.
+                while (true)
+                {
+                    nint extra = BoringSsl.PEM_read_bio_X509(bio, 0, 0, 0);
+                    if (extra == 0)
+                    {
+                        // Exhausted, or stopped on a malformed block - the same distinction
+                        // AddTrustAnchorsPem makes, and for a worse reason here. Reading both as
+                        // end-of-data publishes the leaf with the chain silently cut at the tear,
+                        // ReplaceCertificates returns normally, SSL_CTX_check_private_key passes
+                        // (the leaf does match the key), and every client that needs the missing
+                        // intermediate fails path-building while the operator's only signal - did
+                        // the rotation throw - says it went fine. A renewal read mid-write is the
+                        // ordinary way to produce exactly this file. SSL_CTX_use_certificate_chain_file,
+                        // which the path route uses and this mirrors, refuses it outright.
+                        if (!BoringSsl.ErrorIsEndOfPem())
+                        {
+                            throw new IOException(
+                                $"{source} is malformed after the leaf; the rest of the chain "
+                                + "would have been ignored and the certificate served without it.");
+                        }
+
+                        BoringSsl.ERR_clear_error();   // end-of-data queues PEM_R_NO_START_LINE
+                        break;
+                    }
+                    if (BoringSsl.SSL_CTX_add_extra_chain_cert(ctx, extra) != 1)
+                    {
+                        BoringSsl.X509_free(extra);
+                        throw new IOException($"{source} chain: {BoringSsl.LastError()}");
+                    }
+                }
+            }
+            finally
+            {
+                BoringSsl.BIO_free(bio);
+            }
+        }
+    }
+
+    private static unsafe void LoadKeyPem(nint ctx, byte[] bytes, string source, string what)
+    {
+        fixed (byte* p = bytes)
+        {
+            nint bio = BoringSsl.BIO_new_mem_buf(p, bytes.Length);
+            if (bio == 0)
+            {
+                throw new IOException($"{source}: {BoringSsl.LastError()}");
+            }
+
+            try
+            {
+                nint key = BoringSsl.PEM_read_bio_PrivateKey(bio, 0, 0, 0);
+                if (key == 0)
+                {
+                    throw new IOException($"{source} carries no private key: {BoringSsl.LastError()}");
+                }
+                int ok = BoringSsl.SSL_CTX_use_PrivateKey(ctx, key);
+                BoringSsl.EVP_PKEY_free(key);
+                if (ok != 1 && BoringSsl.ErrorIsKeyMismatch())
+                {
+                    throw PairMismatch(what);
+                }
+                if (ok != 1)
+                {
+                    throw new IOException($"{source}: {BoringSsl.LastError()}");
+                }
+            }
+            finally
+            {
+                BoringSsl.BIO_free(bio);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Run the server handshake on an accepted connection, on the handler's thread. Returns the session that carries the
+    /// connection from there; any application data that arrived alongside the final handshake flight is already in
+    /// <see cref="TlsSession.DrainPlaintext"/>.
+    /// </summary>
+    public async ValueTask<TlsSession> AcceptAsync(TcpConnection conn)
+    {
+        ArgumentNullException.ThrowIfNull(conn);
+
+        // Read once, here: whichever certificates are in force when this connection starts are the ones it uses. SSL_new
+        // takes its own reference, so a rotation a moment later cannot pull the context out from under this handshake.
+        Certificates? current = _slot.Current;
+        ObjectDisposedException.ThrowIf(current is null, this);
+
+        nint ssl = BoringSsl.SSL_new(current.Default);
+        if (ssl == 0)
+        {
+            throw new IOException($"SSL_new: {BoringSsl.LastError()}");
+        }
+
+        nint rbio = BoringSsl.BIO_new(BoringSsl.BIO_s_mem());
+        nint wbio = BoringSsl.BIO_new(BoringSsl.BIO_s_mem());
+        BoringSsl.SSL_set_bio(ssl, rbio, wbio);   // ssl owns both BIOs now
+        BoringSsl.SSL_set_accept_state(ssl);
+
+        var session = new TlsSession(ssl, rbio, wbio, conn);
+
+        // Associate the session with this SSL so the keylog callback writes the secret onto it directly (no global map).
+        // The handle is freed in TlsSession.Dispose.
+        GCHandle handle = GCHandle.Alloc(session);
+        BoringSsl.SSL_set_ex_data(ssl, SslSessionIndex, GCHandle.ToIntPtr(handle));
+        session.AttachHandle(handle);
+
+        // Under the sweep from here until the handshake settles, either way.
+        PendingHandshake? pending = null;
+        if (_options.HandshakeTimeoutMs > 0)
+        {
+            pending = new PendingHandshake { Conn = conn, DeadlineMs = Native.MonotonicMs + _options.HandshakeTimeoutMs };
+            _handshakes.Enqueue(pending);
+        }
+
+        try
+        {
+            // Nothing else uses the session until this returns it, so the handshake needs no lock.
+            while (true)
+            {
+                int ret = BoringSsl.Accept(ssl, out int err);
+                string? failure = ret != 1 && err != BoringSsl.SSL_ERROR_WANT_READ ? BoringSsl.LastError() : null;
+
+                if (session.StageRecords(conn) > 0)   // server flights, and a failure's alert
+                {
+                    await conn.FlushAsync();
+                }
+
+                if (ret == 1)
+                {
+                    break;
+                }
+                if (failure is not null)
+                {
+                    throw new IOException($"TLS handshake failed: {failure}");
+                }
+
+                RecvSnapshot snapshot = await conn.ReadAsync();
+                bool fed = FeedInbound(conn, rbio, snapshot);
+
+                if (snapshot.IsClosed && !fed)
+                {
+                    throw new IOException("connection closed during TLS handshake");
+                }
+            }
+
+            if (pending is not null)
+            {
+                Volatile.Write(ref pending.Conn, null);   // the deadline bounds a peer that will not finish a handshake
+            }
+
+            // Available only once the handshake is complete, and the handler needs it before it decides which protocol
+            // loop to run.
+            session.CaptureAlpn();
+            session.CapturePeerCertificate();
+
+            // The kernel's TLS attaches only to an ESTABLISHED socket: a client that sent its request and half-closed with
+            // its Finished, or closed at once, keeps BoringSSL both ways. Until EnableTx below, the ULP passes bytes through.
+            bool kernel = _options.KernelTx && Ktls.Attach(conn.ClientFd);
+
+            // kTLS RX takes over at a record boundary. The records the handshake already pulled off the socket are
+            // invisible to the kernel, so BoringSSL decrypts them and the kernel's record sequence starts after them. No
+            // read is in flight now, so what the socket holds is exactly what follows: a record cut short by what has
+            // arrived is completed from it if its rest is there, and otherwise this connection stays on BoringSSL. -1 is
+            // that.
+            int handedRecords = -1;
+            if (kernel && _options.KernelRx && session.ClientSecret is not null)
+            {
+                handedRecords = session.CountPendingRecords(out int missing);
+                while (missing > 0 && TakeWaiting(conn.ClientFd, rbio, missing) > 0)
+                {
+                    handedRecords = session.CountPendingRecords(out missing);
+                }
+
+                if (missing > 0)
+                {
+                    handedRecords = -1;
+                }
+                conn.MarkReadable();   // what was taken above was taken past the connection's read state
+            }
+
+            // App data that rode in with the client's Finished is sitting in the rbio - decrypt it now so the handler
+            // starts with a clean slate.
+            try
+            {
+                session.DrainPending();
+            }
+            catch (IOException)
+            {
+                // A record of it that failed left BoringSSL's fatal alert. The kernel has none of the write side yet, so it
+                // goes as BoringSSL made it, before the handshake fails.
+                if (session.StageRecords(conn) > 0)
+                {
+                    await conn.FlushAsync();
+                }
+                throw;
+            }
+
+            // Everything the handshake needed to send is flushed; from the next write on, the kernel produces the records.
+            if (kernel)
+            {
+                // The keylog secret exists only on TLS 1.3, which the kTLS posture pins, so its absence is a real failure.
+                byte[] secret = session.ServerSecret
+                    ?? throw new IOException("TLS handshake completed but no server traffic secret was captured");
+                Ktls.EnableTx(conn.ClientFd, secret);
+                session.MarkTxEnabled();
+            }
+            else
+            {
+                // No TLS ULP on this socket: KernelTx is off, or the socket had left ESTABLISHED. The raw secrets have no
+                // further use - and a TLS 1.2 handshake never produced them.
+                session.ZeroSecrets();
+            }
+
+            // RX goes to the kernel only at the boundary found above, and not once the peer's close_notify is in: nothing
+            // more comes, and BoringSSL's reader ends its input there.
+            if (handedRecords >= 0 && session.ClientSecret is not null && !session.Closed)
+            {
+                Ktls.EnableRx(conn.ClientFd, session.ClientSecret, (ulong)handedRecords);
+                session.ClientSecret = null;   // EnableRx zeroed it
+                session.MarkKernelRx();
+            }
+            else if (session.ClientSecret is not null)
+            {
+                CryptographicOperations.ZeroMemory(session.ClientSecret);
+                session.ClientSecret = null;
+            }
+
+            return session;
+        }
+        catch
+        {
+            session.Dispose();   // frees the ex_data GCHandle and the SSL (+ BIOs)
+            throw;
+        }
+        finally
+        {
+            if (pending is not null)
+            {
+                Volatile.Write(ref pending.Conn, null);   // the sweep drops settled entries when it reaches them
+            }
+        }
+    }
+
+    private static unsafe bool FeedInbound(TcpConnection conn, nint rbio, in RecvSnapshot snapshot)
+    {
+        bool any = false;
+        while (conn.TryGetItem(snapshot, out SpscRecvRing.Item item))
+        {
+            if (item.HasBuffer)
+            {
+                BoringSsl.BIO_write(rbio, item.Ptr, item.Len);
+                conn.ReturnBuffer(in item);
+                any = true;
+            }
+        }
+        return any;
+    }
+
+    // Takes up to `count` bytes already waiting in the socket into the read BIO, without blocking.
+    private static unsafe int TakeWaiting(int fd, nint rbio, int count)
+    {
+        byte* buffer = stackalloc byte[16 * 1024];
+        long n = Native.recv(fd, buffer, (nuint)Math.Min(count, 16 * 1024), Native.MSG_DONTWAIT);
+        if (n <= 0)
+        {
+            return 0;   // nothing waiting, or an error the connection's next read reports
+        }
+        BoringSsl.BIO_write(rbio, buffer, (int)n);
+        return (int)n;
+    }
+
+    [UnmanagedCallersOnly]
+    private static void KeylogCallback(nint ssl, nint line)
+    {
+        // Guarded for the same reason ServerNameCallback is: BoringSSL's C frame sits between here
+        // and any managed caller, so an escaping exception aborts the PROCESS rather than faulting
+        // one connection - uncatchably, and with no stack to read. The body decodes hex and
+        // allocates, so it is not throw-free by inspection.
+        try
+        {
+            KeylogCore(ssl, line);
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"[tls] IOX-TLS-002 keylog callback faulted: {e}");
+        }
+    }
+
+    private static unsafe void KeylogCore(nint ssl, nint line)
+    {
+        // Read in place: a string of the line would keep the secret, as hex, where nothing can zero it (#542).
+        ReadOnlySpan<byte> text = MemoryMarshal.CreateReadOnlySpanFromNullTerminated((byte*)line);
+
+        bool server = text.StartsWith("SERVER_TRAFFIC_SECRET_0 "u8);
+        bool client = text.StartsWith("CLIENT_TRAFFIC_SECRET_0 "u8);
+        if (!server && !client)
+        {
+            return;
+        }
+
+        // Resolve the session from the SSL's ex_data (set in AcceptAsync) - no global pointer map.
+        nint data = BoringSsl.SSL_get_ex_data(ssl, SslSessionIndex);
+        if (data == 0 || GCHandle.FromIntPtr(data).Target is not TlsSession session)
+        {
+            return;
+        }
+
+        byte[]? secret = TrafficSecret(text);
+        if (secret is null)
+        {
+            return;
+        }
+
+        if (server)
+        {
+            session.ServerSecret = secret;
+        }
+        else
+        {
+            session.ClientSecret = secret;   // the RX half; only used when TlsOptions.KernelRx is on
+        }
+    }
+
+    // The secret ending a "<SIDE>_TRAFFIC_SECRET_0 <client_random_hex> <secret_hex>" line, decoded from its bytes.
+    internal static byte[]? TrafficSecret(ReadOnlySpan<byte> line)
+    {
+        int lastSpace = line.LastIndexOf((byte)' ');
+        return lastSpace <= 0 ? null : Convert.FromHexString(line[(lastSpace + 1)..].TrimEnd(" \r\n"u8));
+    }
+
+    [UnmanagedCallersOnly]
+    private static unsafe int AlpnSelectCallback(nint ssl, nint outPtr, nint outLen, nint inPtr, uint inLen, nint arg)
+    {
+        // Same reason as the other two: an exception crossing BoringSSL's frame aborts the process.
+        // NOACK on failure is the safe answer - it declines ALPN and lets the handshake continue,
+        // which is what this returns for "nothing in common" anyway.
+        try
+        {
+            return AlpnSelectCore(outPtr, outLen, inPtr, inLen, arg);
+        }
+        catch (Exception e)
+        {
+            Console.Error.WriteLine($"[tls] IOX-TLS-003 alpn callback faulted: {e}");
+            return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+        }
+    }
+
+    private static unsafe int AlpnSelectCore(nint outPtr, nint outLen, nint inPtr, uint inLen, nint arg)
+    {
+        if (arg == 0 || GCHandle.FromIntPtr(arg).Target is not byte[] wire)
+        {
+            return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+        }
+
+        // SERVER preference: walk OUR list in order and take the first the client also offered, so
+        // the order in TlsOptions.Alpn is what decides. Walking the client's list instead would
+        // hand it the choice, which is not what an operator listing ["h2", "http/1.1"] means.
+        //
+        // *out points into the CLIENT's buffer rather than ours - standard practice, since that
+        // buffer outlives the callback and ours would have to be pinned to match.
+        var offered = new ReadOnlySpan<byte>((void*)inPtr, (int)inLen);
+
+        int ours = 0;
+        while (ours < wire.Length)
+        {
+            int wantLength = wire[ours];
+            ReadOnlySpan<byte> want = wire.AsSpan(ours + 1, wantLength);
+
+            int theirs = 0;
+            while (theirs < offered.Length)
+            {
+                int haveLength = offered[theirs];
+                if (theirs + 1 + haveLength > offered.Length)
+                {
+                    break;   // malformed offer list; stop rather than read past it
+                }
+
+                if (haveLength == wantLength && offered.Slice(theirs + 1, haveLength).SequenceEqual(want))
+                {
+                    *(nint*)outPtr = inPtr + theirs + 1;
+                    *(byte*)outLen = (byte)haveLength;
+                    return BoringSsl.SSL_TLSEXT_ERR_OK;
+                }
+                theirs += 1 + haveLength;
+            }
+
+            ours += 1 + wantLength;
+        }
+
+        // Nothing in common. NOACK continues without the extension rather than failing the
+        // handshake - the client may still speak HTTP/1.1 quite happily.
+        return BoringSsl.SSL_TLSEXT_ERR_NOACK;
+    }
+
+    /// <summary>
+    /// Protocols as ALPN wants them: each one a length byte then its ASCII name, in our preference
+    /// order. The select callback walks this, so position here is what decides the negotiation.
+    /// </summary>
+    private static byte[] BuildAlpnWire(string[] protocols)
+    {
+        if (protocols.Length == 0)
+        {
+            throw new ArgumentException("At least one ALPN protocol is required.", nameof(protocols));
+        }
+
+        int total = 0;
+        foreach (string protocol in protocols)
+        {
+            if (protocol.Length is 0 or > 255)
+            {
+                throw new ArgumentException($"ALPN protocol '{protocol}' must be 1..255 bytes.", nameof(protocols));
+            }
+            // Each char goes out as one byte, so any other name would be sent as a different protocol.
+            if (!System.Text.Ascii.IsValid(protocol))
+            {
+                throw new ArgumentException($"ALPN protocol '{protocol}' must be ASCII.", nameof(protocols));
+            }
+            total += 1 + protocol.Length;
+        }
+
+        var wire = new byte[total];
+        int cursor = 0;
+        foreach (string protocol in protocols)
+        {
+            wire[cursor++] = (byte)protocol.Length;
+            for (int i = 0; i < protocol.Length; i++)
+            {
+                wire[cursor++] = (byte)protocol[i];
+            }
+        }
+        return wire;
+    }
+}

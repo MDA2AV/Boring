@@ -1,0 +1,20 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <RootNamespace>Boring</RootNamespace>
+    <BoringNativeRid>linux-x64</BoringNativeRid>
+    <BoringNativeRid Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">linux-arm64</BoringNativeRid>
+    <!-- ioxide's BoringSSL shim (built by ioxide's scripts/build-boringssl-native.sh), copied from ioxide 0.37.764. -->
+    <BoringSslRuntimes>$(MSBuildThisFileDirectory)runtimes</BoringSslRuntimes>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="Boring.Tests" />
+    <None Include="$(BoringSslRuntimes)/linux-x64/native/libioxide_boringssl.so" Pack="true" PackagePath="runtimes/linux-x64/native/" Visible="false" />
+    <None Include="$(BoringSslRuntimes)/linux-arm64/native/libioxide_boringssl.so" Pack="true" PackagePath="runtimes/linux-arm64/native/" Visible="false"
+          Condition="Exists('$(BoringSslRuntimes)/linux-arm64/native/libioxide_boringssl.so')" />
+    <None Include="$(BoringSslRuntimes)/$(BoringNativeRid)/native/libioxide_boringssl.so" CopyToOutputDirectory="PreserveNewest" Link="libioxide_boringssl.so" />
+  </ItemGroup>
+
+</Project>

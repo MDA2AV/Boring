@@ -1,0 +1,8 @@
+<Solution>
+  <Project Path="src/Boring/Boring.csproj" />
+  <Project Path="tests/Boring.Tests/Boring.Tests.csproj" />
+  <Project Path="samples/Raw/Boring.Samples.Raw.csproj" />
+  <Project Path="samples/TlsPipes/Boring.Samples.TlsPipes.csproj" />
+  <Project Path="samples/Sockets/Boring.Samples.Sockets.csproj" />
+  <Project Path="samples/SocketsTls/Boring.Samples.SocketsTls.csproj" />
+</Solution>
