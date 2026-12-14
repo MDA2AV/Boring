@@ -14,7 +14,7 @@ using Boring.Tls;
 //  Knobs, from the environment:
 //      BORING_PORT              8080
 //      BORING_TLS_PORT          8081, served when the certificate is there
-//      BORING_REACTORS          the framework's default: one per 16 cores
+//      BORING_REACTORS          the framework's default: one per 8 cores
 //      TLS_CERT / TLS_KEY       /certs/server.crt, /certs/server.key
 //      DATASET_PATH             /data/dataset.json
 // ─────────────────────────────────────────────────────────────────────────────────────────────

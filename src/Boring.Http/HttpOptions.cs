@@ -22,8 +22,8 @@ public sealed class HttpOptions
     /// <summary>The TLS the <see cref="TlsPort"/> is served with: Boring's BoringSSL, ALPN http/1.1 by default.</summary>
     public TlsOptions? Tls { get; init; }
 
-    /// <summary>Boring's reactor threads, which only wait and accept: requests run on the thread pool. One per 16 cores by default.</summary>
-    public int ReactorCount { get; init; } = Math.Max(1, Environment.ProcessorCount / 16);
+    /// <summary>Boring's reactor threads, which only wait and accept: requests run on the thread pool. One per 8 cores by default.</summary>
+    public int ReactorCount { get; init; } = Math.Max(1, Environment.ProcessorCount / 8);
 
     /// <summary>How long a connection may stay silent, idle between requests or partway through one, before it is closed; 0 is off.</summary>
     public int ReadTimeoutMs { get; init; } = 60_000;
