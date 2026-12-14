@@ -7,12 +7,26 @@
     <BoringNativeRid Condition="'$([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture)' == 'Arm64'">linux-arm64</BoringNativeRid>
     <!-- ioxide's BoringSSL shim (built by ioxide's scripts/build-boringssl-native.sh), copied from ioxide 0.37.764. -->
     <BoringSslRuntimes>$(MSBuildThisFileDirectory)runtimes</BoringSslRuntimes>
+
+    <PackageId>Boring</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>MDA2AV</Authors>
+    <Description>A boring epoll TCP engine for .NET. A few reactor threads only wait and accept, and every connection is served on the .NET thread pool, so a handler that blocks or computes holds only its own thread. Pooled receive buffers, System.IO.Pipelines adapters, read and send timeouts, and TLS on a bundled BoringSSL (libioxide_boringssl.so) with optional kernel TLS. Linux only.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/MDA2AV/Boring</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/MDA2AV/Boring</RepositoryUrl>
+    <PackageTags>epoll;networking;tcp;server;linux;threadpool;tls;boringssl</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
   </PropertyGroup>
 
   <!-- Runtime async on .NET 11: the runtime suspends and resumes async methods itself, with no compiler state machine. -->
   <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
     <Features>$(Features);runtime-async=on</Features>
   </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="../../README.md" Pack="true" PackagePath="" Visible="false" />
+  </ItemGroup>
 
   <ItemGroup>
     <InternalsVisibleTo Include="Boring.Tests" />
