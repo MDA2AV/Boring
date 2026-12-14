@@ -9,6 +9,11 @@
     <BoringSslRuntimes>$(MSBuildThisFileDirectory)runtimes</BoringSslRuntimes>
   </PropertyGroup>
 
+  <!-- Runtime async on .NET 11: the runtime suspends and resumes async methods itself, with no compiler state machine. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <Features>$(Features);runtime-async=on</Features>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Boring.Tests" />
     <None Include="$(BoringSslRuntimes)/linux-x64/native/libioxide_boringssl.so" Pack="true" PackagePath="runtimes/linux-x64/native/" Visible="false" />

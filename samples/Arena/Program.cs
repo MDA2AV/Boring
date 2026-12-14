@@ -14,6 +14,7 @@ using Boring.Tls;
 //  Knobs, from the environment:
 //      BORING_PORT              8080
 //      BORING_TLS_PORT          8081, served when the certificate is there
+//      BORING_REACTORS          the framework's default: one per 16 cores
 //      TLS_CERT / TLS_KEY       /certs/server.crt, /certs/server.key
 //      DATASET_PATH             /data/dataset.json
 // ─────────────────────────────────────────────────────────────────────────────────────────────
@@ -27,6 +28,7 @@ ushort port = (ushort)Env("BORING_PORT", 8080);
 ushort tlsPort = (ushort)Env("BORING_TLS_PORT", 8081);
 var app = new HttpApp(new HttpOptions
 {
+    ReactorCount = Env("BORING_REACTORS", new HttpOptions().ReactorCount),
     Port = port,
     TlsPort = tls ? tlsPort : null,
     Tls = tls ? new TlsOptions { CertificatePath = certificate, KeyPath = key } : null,

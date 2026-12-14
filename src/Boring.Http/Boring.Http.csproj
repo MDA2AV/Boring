@@ -5,6 +5,11 @@
     <RootNamespace>Boring.Http</RootNamespace>
   </PropertyGroup>
 
+  <!-- Runtime async on .NET 11: the runtime suspends and resumes async methods itself, with no compiler state machine. -->
+  <PropertyGroup Condition="'$(TargetFramework)' == 'net11.0'">
+    <Features>$(Features);runtime-async=on</Features>
+  </PropertyGroup>
+
   <ItemGroup>
     <InternalsVisibleTo Include="Boring.Http.Tests" />
   </ItemGroup>
