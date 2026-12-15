@@ -175,6 +175,20 @@ internal static class Client
         return socket;
     }
 
+    /// <summary>A client with a small receive window: until it reads, the server's sends fill the socket and wait.</summary>
+    public static Socket ConnectSmallWindow(Server server, int timeoutMs = 10_000)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+            ReceiveBufferSize = 16 * 1024,   // before the connect, which settles the window
+            ReceiveTimeout = timeoutMs,
+            SendTimeout = timeoutMs,
+        };
+        socket.Connect(server.EndPoint!);
+        return socket;
+    }
+
     public static byte[] ReadExactly(Socket socket, int count)
     {
         var bytes = new byte[count];

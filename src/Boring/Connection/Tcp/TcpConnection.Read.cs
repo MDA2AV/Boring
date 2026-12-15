@@ -44,10 +44,18 @@ public sealed unsafe partial class TcpConnection
     /// <summary>A read waits on the connection.</summary>
     internal bool ReadParked => Volatile.Read(ref _rd) == Parked;
 
+    /// <summary>The size of each receive buffer: <see cref="ServerConfig.RecvBufferSize"/>.</summary>
+    internal int RecvBufferSize => _buffers.BufferSize;
+
     /// <summary>
     /// What has arrived, or a wait for more. Take its items with <see cref="TryGetItem"/>, give each buffer back with
     /// <see cref="ReturnBuffer"/>; <see cref="RecvSnapshot.IsClosed"/> says nothing more will come after them.
     /// </summary>
+    /// <remarks>
+    /// Each item holds a whole receive buffer however few bytes it carries, so a handler that keeps items across reads,
+    /// waiting for the rest of a message, should copy small ones out and give their buffers back.
+    /// <see cref="TcpConnectionPipeReader"/> does that itself.
+    /// </remarks>
     public ValueTask<RecvSnapshot> ReadAsync()
     {
         if (TryReadOrPark(_readOp, out RecvSnapshot snapshot))
@@ -190,7 +198,7 @@ public sealed unsafe partial class TcpConnection
             }
             else
             {
-                if (state == Closed && Volatile.Read(ref _handlerDone) != 0 && TryAddRef())
+                if (state == Closed && Volatile.Read(ref _handlerDone) != 0 && !InputEnded && TryAddRef())
                 {
                     Drain();   // what the peer sends once the handler is gone, until its FIN
                     Release();

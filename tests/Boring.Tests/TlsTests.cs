@@ -133,6 +133,30 @@ internal static class TlsTests
             Check.True(!closeNotify, "a faulted completion sent a close_notify");
         });
 
+        runner.Test("tls: a client that half-closes after its request still gets all of the answer, then the close_notify", () =>
+        {
+            const int Answer = 8 << 20;
+            Server server = StartTls(tls => async connection =>
+            {
+                TlsSession session = await tls.AcceptAsync(connection);
+                await using var pipe = new TlsConnectionDualPipe(connection, session);
+                ReadResult request = await pipe.Input.ReadAsync();
+                pipe.Input.AdvanceTo(request.Buffer.End);
+                pipe.Output.GetSpan(Answer)[..Answer].Fill((byte)'t');
+                pipe.Output.Advance(Answer);
+            });   // the pipe's disposal ends the writing: most of the answer and the close_notify go after the return
+
+            using var client = new StrictTlsClient(Client.ConnectSmallWindow(server));
+            client.Write("request"u8);
+            Thread.Sleep(100);
+            client.ShutdownSend();
+            Thread.Sleep(300);
+            (byte[] data, bool closeNotify) = client.ReadToEnd();
+            Check.Equal(Answer, data.Length, "bytes of the answer");
+            Check.True(data.AsSpan().IndexOfAnyExcept((byte)'t') < 0, "the answer arrived damaged");
+            Check.True(closeNotify, "the stream ended without a close_notify");
+        });
+
         runner.Test("ktls: completing the writer sends the kernel's close_notify after what was written", () =>
         {
             RequireKtls();

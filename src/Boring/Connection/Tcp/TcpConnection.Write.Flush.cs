@@ -12,7 +12,14 @@ namespace Boring;
 public sealed unsafe partial class TcpConnection
 {
     private const int SendDone = 0, SendBlocked = 1, SendFailed = 2;
-    private const int WriteOpen = 0, WriteEndAsked = 1, WriteEnding = 3, WriteEndDone = 2;
+    private const int WriteOpen = 0, WriteEndAsked = 1, WriteEnding = 3, WriteEndDone = 2, WriteEndClaimed = 4;
+
+    // The write side's own states, past the shared ones: a parked flush's delivery is sending, and owns the buffer.
+    private const int Sending = 5;        // no edge since it began
+    private const int SendingReady = 6;   // an edge came meanwhile: it tries again before it parks
+
+    // A flush owns the buffer: parked, queued for delivery, or its delivery sending.
+    private static bool FlushOut(int state) => state is Parked or Delivering or Sending or SendingReady;
 
     private int _wr = Ready;
     private IFlushListener? _flushListener;
@@ -68,7 +75,7 @@ public sealed unsafe partial class TcpConnection
     /// </summary>
     internal void SendOrDropStaged(bool send)
     {
-        if (Volatile.Read(ref _wr) is Parked or Delivering)
+        if (FlushOut(Volatile.Read(ref _wr)))
         {
             return;   // nothing was staged since that flush began: writing is refused meanwhile
         }
@@ -82,7 +89,7 @@ public sealed unsafe partial class TcpConnection
 
     private void DropStaged()
     {
-        if (Volatile.Read(ref _wr) is not (Parked or Delivering))
+        if (!FlushOut(Volatile.Read(ref _wr)))
         {
             _written = _sent = 0;
         }
@@ -163,6 +170,7 @@ public sealed unsafe partial class TcpConnection
         }
 
         _written = _sent = 0;
+        ShrinkWriteBuffer();
         return SendDone;
     }
 
@@ -175,6 +183,13 @@ public sealed unsafe partial class TcpConnection
             if (state == Idle)
             {
                 if (Interlocked.CompareExchange(ref _wr, Ready, Idle) == Idle)
+                {
+                    return;
+                }
+            }
+            else if (state == Sending)
+            {
+                if (Interlocked.CompareExchange(ref _wr, SendingReady, Sending) == Sending)
                 {
                     return;
                 }
@@ -216,10 +231,11 @@ public sealed unsafe partial class TcpConnection
         }
     }
 
-    // True when the same flusher waits on.
+    // True when the same flusher waits on. Sending while it sends, not Idle: an end asked for meanwhile must see the
+    // flush out and leave the buffer to it.
     private bool FinishParkedFlush()
     {
-        if (Interlocked.CompareExchange(ref _wr, Idle, Delivering) != Delivering)
+        if (Interlocked.CompareExchange(ref _wr, Sending, Delivering) != Delivering)
         {
             _written = _sent = 0;   // ended meanwhile
             return false;
@@ -228,10 +244,6 @@ public sealed unsafe partial class TcpConnection
         while (true)
         {
             int sent = SendPending();
-            if (sent == SendDone)
-            {
-                return false;
-            }
             if (sent == SendFailed)
             {
                 MarkClosed();
@@ -241,25 +253,31 @@ public sealed unsafe partial class TcpConnection
             while (true)
             {
                 int state = Volatile.Read(ref _wr);
-                if (state == Idle)
+                if (state is not (Sending or SendingReady))
                 {
-                    if (Interlocked.CompareExchange(ref _wr, Parked, Idle) == Idle)
+                    _written = _sent = 0;   // ended meanwhile
+                    return false;
+                }
+
+                if (sent == SendDone)
+                {
+                    // Off Sending, an edge that came meanwhile kept as Ready.
+                    if (Interlocked.CompareExchange(ref _wr, state == SendingReady ? Ready : Idle, state) == state)
                     {
-                        Volatile.Write(ref FlushParkedMs, MonotonicMs);
+                        return false;
+                    }
+                }
+                else if (state == Sending)
+                {
+                    Volatile.Write(ref FlushParkedMs, MonotonicMs);
+                    if (Interlocked.CompareExchange(ref _wr, Parked, Sending) == Sending)
+                    {
                         return true;
                     }
                 }
-                else if (state == Ready)
+                else if (Interlocked.CompareExchange(ref _wr, Sending, SendingReady) == SendingReady)
                 {
-                    if (Interlocked.CompareExchange(ref _wr, Idle, Ready) == Ready)
-                    {
-                        break;
-                    }
-                }
-                else
-                {
-                    _written = _sent = 0;
-                    return false;
+                    break;
                 }
             }
         }
@@ -272,13 +290,15 @@ public sealed unsafe partial class TcpConnection
     /// </summary>
     internal void EndWriteSide(byte[]? records, bool alert)
     {
-        if (Interlocked.CompareExchange(ref _writeEnd, WriteEndAsked, WriteOpen) != WriteOpen)
+        if (Interlocked.CompareExchange(ref _writeEnd, WriteEndClaimed, WriteOpen) != WriteOpen)
         {
             return;
         }
 
+        // Set before the end is asked for: a flush finishing on the pool may run it the moment it is.
         _endRecords = records;
         _endAlert = alert;
+        Interlocked.Exchange(ref _writeEnd, WriteEndAsked);
         TryFinishEnd();
     }
 
@@ -294,7 +314,7 @@ public sealed unsafe partial class TcpConnection
         }
 
         int state = Volatile.Read(ref _wr);
-        if (state is Parked or Delivering)
+        if (FlushOut(state))
         {
             return;
         }
@@ -333,7 +353,13 @@ public sealed unsafe partial class TcpConnection
         }
         shutdown(ClientFd, SHUT_WR);
         Volatile.Write(ref WriteEndMs, MonotonicMs);
-        Volatile.Write(ref _writeEnd, WriteEndDone);
+        Interlocked.Exchange(ref _writeEnd, WriteEndDone);
+
+        // With the handler gone and the peer's input over, this end was all the socket waited for.
+        if (Volatile.Read(ref _handlerDone) != 0 && InputEnded)
+        {
+            ReleaseSocket();
+        }
     }
 
     // The connection's own flush: the value task FlushAsync hands out, and the pool work item that finishes a parked one.

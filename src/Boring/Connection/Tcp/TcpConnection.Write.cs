@@ -1,14 +1,23 @@
 namespace Boring;
 
 /// <summary>
-/// The write side's staging: what is written lands in the connection's buffer, which grows to hold it, and
-/// <see cref="FlushAsync"/> sends it. Writing is refused while a flush is out, since that flush is reading the buffer.
+/// The write side's staging: what is written lands in the connection's buffer, and <see cref="FlushAsync"/> sends it.
+/// Writing is refused while a flush is out, since that flush is reading the buffer.
 /// </summary>
+/// <remarks>
+/// The buffer is made on the first write, <see cref="TcpOptions.WriteSlabSize"/> bytes, and grows to hold whatever is
+/// written before a flush. Once a flush has sent everything, a buffer grown past that size is let go: a keep-alive
+/// connection that once sent a large answer doesn't hold its size for the rest of its life.
+/// </remarks>
 public sealed unsafe partial class TcpConnection
 {
-    private byte[] _write;
+    private byte[] _write = [];
     private int _written;   // staged: _write[0.._written)
     private int _sent;      // of which this much is with the kernel, during a flush
+    private readonly int _writeSlabSize;
+
+    /// <summary>The write buffer's size now: 0 before the first write, and after a large answer has gone out.</summary>
+    internal int WriteBufferSize => _write.Length;
 
     /// <summary>Room to write at least <paramref name="sizeHint"/> bytes; <see cref="Advance"/> stages them.</summary>
     public Memory<byte> GetMemory(int sizeHint = 0)
@@ -44,11 +53,11 @@ public sealed unsafe partial class TcpConnection
     }
 
     /// <summary>What was staged and not flushed: a flush isn't out, and something is waiting for one.</summary>
-    internal bool HasUnflushed => Volatile.Read(ref _written) > 0 && Volatile.Read(ref _wr) is not (Parked or Delivering);
+    internal bool HasUnflushed => Volatile.Read(ref _written) > 0 && !FlushOut(Volatile.Read(ref _wr));
 
     private void ThrowIfFlushing()
     {
-        if (Volatile.Read(ref _wr) is Parked or Delivering)
+        if (FlushOut(Volatile.Read(ref _wr)))
         {
             throw new InvalidOperationException("Cannot write while a flush is in progress.");
         }
@@ -62,7 +71,7 @@ public sealed unsafe partial class TcpConnection
             return;
         }
 
-        int size = _write.Length;
+        int size = Math.Max(_write.Length, _writeSlabSize);
         while (size - _written < needed)
         {
             size = checked(size * 2);
@@ -71,5 +80,15 @@ public sealed unsafe partial class TcpConnection
         byte[] larger = GC.AllocateUninitializedArray<byte>(size);
         _write.AsSpan(0, _written).CopyTo(larger);
         _write = larger;
+    }
+
+    // Everything staged has gone out, so nothing in the buffer is needed: one grown past the slab goes, and the next
+    // write starts over at WriteSlabSize.
+    private void ShrinkWriteBuffer()
+    {
+        if (_write.Length > _writeSlabSize)
+        {
+            _write = [];
+        }
     }
 }

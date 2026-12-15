@@ -17,7 +17,10 @@ public sealed class TcpOptions
     /// <summary>Accept queue depth of each listener.</summary>
     public int ListenBacklog { get; init; } = 1024;
 
-    /// <summary>A connection's write buffer to start with. It grows to hold whatever is written before a flush.</summary>
+    /// <summary>
+    /// A connection's write buffer, made on its first write. It grows to hold whatever is written before a flush, and once
+    /// a flush has sent everything, a buffer grown past this size is let go, so the most an idle connection keeps is this.
+    /// </summary>
     public int WriteSlabSize { get; init; } = 16 * 1024;
 
     /// <summary>TCP_NODELAY on every accepted connection.</summary>

@@ -40,6 +40,9 @@ internal sealed unsafe class RecvBufferPool : IDisposable
 
     public byte* Address(int id) => (byte*)Volatile.Read(ref _slabs)[id >> SlabShift] + (long)(id & (SlabBuffers - 1)) * BufferSize;
 
+    /// <summary>Slabs allocated so far, 64 buffers each: the pool's high-water mark, since it never gives one back.</summary>
+    internal int SlabCount => Volatile.Read(ref _slabCount);
+
     public int Rent()
     {
         ThreadCache cache = Cache();

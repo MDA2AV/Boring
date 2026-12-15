@@ -53,7 +53,7 @@ public sealed unsafe partial class TcpConnection
         ListenerPort = listenerPort;
         Slot = slot;
         Generation = generation;
-        _write = GC.AllocateUninitializedArray<byte>(server.Config.Tcp.WriteSlabSize);
+        _writeSlabSize = server.Config.Tcp.WriteSlabSize;
         _readOp = new ReadOperation(this);
         _flushOp = new FlushOperation(this);
         _endListener = new EndListener(this);
@@ -99,6 +99,7 @@ public sealed unsafe partial class TcpConnection
         {
             _written = _sent = 0;   // taken from the parked flush, so the buffer is ours
             Interlocked.Exchange(ref _flushListener, null)?.OnFlushDone();
+            TryFinishEnd();         // an end that waited behind that flush, a completed pipe writer's: its FIN goes now
         }
     }
 
@@ -131,7 +132,8 @@ public sealed unsafe partial class TcpConnection
     }
 
     // The handler's task ended. As ioxide: a FIN after what was flushed, a flush still going out included; what the peer
-    // sends from then on is dropped, until its FIN, which releases the socket, or until ReadTimeoutMs.
+    // sends from then on is dropped. The socket goes once both directions are done: the peer's FIN is in, and ours is out
+    // behind whatever was still going out. ReadTimeoutMs and SendTimeoutMs bound the waits.
     private void HandlerExited()
     {
         Volatile.Write(ref _handlerDone, 1);
@@ -139,9 +141,13 @@ public sealed unsafe partial class TcpConnection
         EndWriteSide(records: null, alert: false);
         EndReads();
 
-        if (InputEnded || Volatile.Read(ref _stopping) != 0)
+        if (Volatile.Read(ref _stopping) != 0)
         {
             ReleaseSocket();
+        }
+        else if (InputEnded)
+        {
+            InputEndedAfterHandler();
         }
         else
         {
@@ -151,8 +157,20 @@ public sealed unsafe partial class TcpConnection
         Release();   // the handler's
     }
 
-    // With the handler gone, reads what the peer sends and drops it, until its FIN or a failure, which release the socket.
-    // The caller holds a ref. A peer that keeps sending past the budget is cut rather than drained without end.
+    // With the handler gone, the peer's input is over: its FIN, an error, or under kTLS receive its close_notify. The socket
+    // goes now if the writing has ended too, and otherwise once it has (FinishFin): closing the descriptor under a send
+    // still going out, as a completed pipe writer's is, would cut the answer short with an ordinary-looking FIN.
+    private void InputEndedAfterHandler()
+    {
+        Interlocked.Exchange(ref _inputEnded, 1);
+        if (Volatile.Read(ref _writeEnd) == WriteEndDone)
+        {
+            ReleaseSocket();
+        }
+    }
+
+    // With the handler gone, reads what the peer sends and drops it, until its FIN or a failure. The caller holds a ref. A
+    // peer that keeps sending past the budget is cut rather than drained without end.
     private void Drain()
     {
         const int Scratch = 4096;
@@ -180,7 +198,7 @@ public sealed unsafe partial class TcpConnection
             }
             if (errno != EAGAIN)
             {
-                ReleaseSocket();   // the FIN, or an error
+                InputEndedAfterHandler();   // the FIN, or an error
             }
             return;
         }

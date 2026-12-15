@@ -12,7 +12,11 @@ namespace Boring;
 /// giving each buffer back as it is passed. Honors <c>examined</c>: when everything held has been examined, ReadAsync waits
 /// for new bytes instead of returning the same data again.
 /// </summary>
-/// <remarks>One reader at a time, on any thread.</remarks>
+/// <remarks>
+/// One reader at a time, on any thread. A read that fits in the room left in the last held buffer is copied there and its
+/// own buffer given back at once, so what this reader holds is bounded by the bytes it holds, not by the number of reads
+/// they arrived in: a peer trickling a header a byte per segment pins one buffer, not one per byte.
+/// </remarks>
 public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSource<ReadResult>, IRecvBufferHolder, IRecvListener
 {
     // One pooled object per held buffer: sequence segment, reusable memory manager, and the item to give back.
@@ -38,12 +42,30 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
             Next = next;
             NextSlice = next;
         }
+
+        // The tail only, between the caller's reads: copies a later read into the rest of this slice's buffer, when it
+        // fits, and grows the slice over it.
+        public bool TryAppend(in SpscRecvRing.Item item, int bufferSize)
+        {
+            int length = Item.Len;
+            if (bufferSize - length < item.Len)
+            {
+                return false;
+            }
+
+            new ReadOnlySpan<byte>(item.Ptr, item.Len).CopyTo(new Span<byte>(Item.Ptr + length, item.Len));
+            Item.Len = length + item.Len;
+            Manager.Reset(Item.Ptr, Item.Len, Item.Bid);
+            Memory = Manager.Memory;
+            return true;
+        }
     }
 
     private readonly TcpConnection _conn;
+    private readonly int _bufferSize;   // each received item's buffer, whatever it holds
 
     // Held slices, oldest first. _headConsumed is the consumed prefix of the head slice; consumption never mutates
-    // segments, it moves the sequence start.
+    // segments, it moves the sequence start. Ingest may grow the tail over a small read that follows it.
     private Slice? _head;
     private Slice? _tail;
     private int _headConsumed;
@@ -63,6 +85,7 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
     public TcpConnectionPipeReader(TcpConnection connection)
     {
         _conn = connection ?? throw new ArgumentNullException(nameof(connection));
+        _bufferSize = connection.RecvBufferSize;
 
         // So the connection's end gives back what this reader took and never returned.
         _conn.BufferHolder = this;
@@ -155,6 +178,16 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
             if (_completed)
             {
                 _conn.ReturnBuffer(in item);   // a reader done with: nobody will read it
+                continue;
+            }
+
+            // Room left behind the last read takes this one, and its buffer goes back now. Otherwise a caller waiting
+            // for the rest of a message, examining all and consuming none, would hold a whole buffer per read.
+            if (_tail is not null && _tail.TryAppend(in item, _bufferSize))
+            {
+                _conn.ReturnBuffer(in item);
+                _heldBytes += item.Len;
+                any = true;
                 continue;
             }
 
