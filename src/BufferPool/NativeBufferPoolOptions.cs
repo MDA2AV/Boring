@@ -21,9 +21,10 @@ public sealed class NativeBufferPoolOptions
     /// <summary>
     /// Free buffers each thread keeps for itself, taken and given back with no lock: a thread that returns a buffer and soon
     /// rents another gets the same one back. 0 turns the caches off. Up to this many per live thread wait where other
-    /// threads can't reach them; a thread's are taken back once it has exited.
+    /// threads can't reach them; a thread's are taken back once it has exited. 8 by default: enough for a thread holding
+    /// several buffers at once, as a request that arrives over several receives does.
     /// </summary>
-    public int ThreadCacheSize { get; init; } = 1;
+    public int ThreadCacheSize { get; init; } = 8;
 
     /// <summary>
     /// Free lists a thread rents from and returns to past its own cache, picked by the core it runs on. One per core by

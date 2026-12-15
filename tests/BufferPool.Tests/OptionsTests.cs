@@ -5,12 +5,12 @@ internal static class OptionsTests
 {
     public static void Register(Runner runner)
     {
-        runner.Test("options: by default 64 buffers per slab, page-aligned slabs, one cached per thread, a list per core of 32, batches of 16", () =>
+        runner.Test("options: by default 64 buffers per slab, page-aligned slabs, 8 cached per thread, a list per core of 32, batches of 16", () =>
         {
             var options = new NativeBufferPoolOptions { BufferSize = 100 };
             Check.Equal(64, options.BuffersPerSlab, "buffers per slab");
             Check.Equal(Environment.SystemPageSize, options.SlabAlignment, "slab alignment");
-            Check.Equal(1, options.ThreadCacheSize, "thread cache size");
+            Check.Equal(8, options.ThreadCacheSize, "thread cache size");
             Check.Equal(Environment.ProcessorCount, options.CoreLists, "core lists");
             Check.Equal(32, options.CoreListCapacity, "core list capacity");
             Check.Equal(16, options.TransferBatch, "transfer batch");
