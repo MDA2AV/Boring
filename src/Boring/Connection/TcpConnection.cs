@@ -1,4 +1,5 @@
 using Boring.Tls;
+using BufferPool;
 using static Boring.Native;
 
 namespace Boring;
@@ -24,7 +25,7 @@ public sealed unsafe partial class TcpConnection
 
     private readonly Server _server;
     private readonly Reactor _reactor;
-    private readonly RecvBufferPool _buffers;
+    private readonly NativeBufferPool _buffers;
     internal readonly int Slot;
     internal readonly uint Generation;
 

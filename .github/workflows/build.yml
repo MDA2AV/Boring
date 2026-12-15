@@ -33,16 +33,23 @@ jobs:
       - name: Build
         run: dotnet build boring.slnx --configuration Release
 
+      - name: Test BufferPool
+        run: dotnet run --project tests/BufferPool.Tests/BufferPool.Tests.csproj --configuration Release --no-build
+
       - name: Test Boring
         run: dotnet run --project tests/Boring.Tests/Boring.Tests.csproj --configuration Release --no-build
 
       - name: Test Boring.Http
         run: dotnet run --project tests/Boring.Http.Tests/Boring.Http.Tests.csproj --configuration Release --no-build
 
+      - name: Pack BufferPool
+        run: dotnet pack src/BufferPool/BufferPool.csproj --configuration Release --no-build --output ./artifacts
+
       - name: Pack Boring
         run: dotnet pack src/Boring/Boring.csproj --configuration Release --no-build --output ./artifacts
 
-      # Bump <Version> in src/Boring/Boring.csproj to publish; an existing version is skipped.
+      # Bump <Version> in src/BufferPool/BufferPool.csproj or src/Boring/Boring.csproj to publish that package; an existing
+      # version is skipped.
       - name: Publish to NuGet
         if: github.event_name == 'push' && github.ref == 'refs/heads/main'
         env:

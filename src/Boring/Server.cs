@@ -1,5 +1,6 @@
 using System.Net;
 using System.Net.Sockets;
+using BufferPool;
 
 namespace Boring;
 
@@ -10,7 +11,7 @@ namespace Boring;
 public sealed unsafe class Server : IDisposable
 {
     internal readonly Func<TcpConnection, Task> Handler;
-    internal readonly RecvBufferPool Buffers;
+    internal readonly NativeBufferPool Buffers;
     private Reactor[] _reactors = [];
     private int _live;
     private int _state;   // 0 created, 1 running, 2 stopped
@@ -29,7 +30,7 @@ public sealed unsafe class Server : IDisposable
         ArgumentOutOfRangeException.ThrowIfNegative(options.SendTimeoutMs);
         Options = options;
         Handler = handler;
-        Buffers = new RecvBufferPool(options.RecvBufferSize);
+        Buffers = new NativeBufferPool(new NativeBufferPoolOptions { BufferSize = options.RecvBufferSize });
     }
 
     public ServerOptions Options { get; }
