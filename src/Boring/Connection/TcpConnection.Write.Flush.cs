@@ -6,15 +6,15 @@ namespace Boring;
 
 /// <summary>
 /// The write side's sending: <see cref="FlushAsync"/> sends on the caller's thread, and when the socket is full it parks
-/// and the reactor's next writable edge has the rest sent on the pool. The end of the writing, a FIN, goes after any flush
-/// still out, with the TLS layer's last records or its kTLS close_notify ahead of it.
+/// and the reactor's next writable edge has the rest sent on the pool. The end of the writing, the FIN, goes after any
+/// flush still out, with the TLS layer's last records or close_notify ahead of it.
 /// </summary>
 public sealed unsafe partial class TcpConnection
 {
     private const int SendDone = 0, SendBlocked = 1, SendFailed = 2;
     private const int WriteOpen = 0, WriteEndAsked = 1, WriteEnding = 3, WriteEndDone = 2, WriteEndClaimed = 4;
 
-    // The write side's own states, past the shared ones: a parked flush's delivery is sending, and owns the buffer.
+    // The write side's own states: a parked flush's delivery is sending, and owns the buffer.
     private const int Sending = 5;        // no edge since it began
     private const int SendingReady = 6;   // an edge came meanwhile: it tries again before it parks
 
@@ -27,18 +27,18 @@ public sealed unsafe partial class TcpConnection
     private readonly EndListener _endListener;
 
     private int _writeEnd;
-    private byte[]? _endRecords;   // what the TLS layer ended with (BoringSSL's close_notify), sent before the FIN
-    private bool _endAlert;        // under kTLS transmit: a close_notify alert just ahead of the FIN
+    private byte[]? _endRecords;   // BoringSSL's last records, its close_notify: sent before the FIN
+    private bool _endAlert;        // under kTLS transmit: a close_notify just ahead of the FIN
 
-    /// <summary>When the flush waiting now parked, for <see cref="TcpOptions.SendTimeoutMs"/>.</summary>
+    /// <summary>When the flush waiting now parked, for <see cref="ServerOptions.SendTimeoutMs"/>.</summary>
     internal long FlushParkedMs;
 
-    /// <summary>When the FIN went out, for <see cref="TcpOptions.ReadTimeoutMs"/> once the handler is gone.</summary>
+    /// <summary>When the FIN went out, for <see cref="ServerOptions.ReadTimeoutMs"/> once the handler is gone.</summary>
     internal long WriteEndMs;
 
     /// <summary>
     /// Sends what was written. Completes once the kernel has all of it, or once the connection is closed, which drops the
-    /// rest (<see cref="IsClosed"/> says which).
+    /// rest; <see cref="IsClosed"/> says which.
     /// </summary>
     public ValueTask FlushAsync()
     {
@@ -50,14 +50,14 @@ public sealed unsafe partial class TcpConnection
     }
 
     /// <summary>
-    /// Half-close, <c>shutdown(SHUT_WR)</c>: the peer gets a FIN once what was flushed is out, a flush still going out
-    /// included, and the read side stays open. What was staged and not flushed isn't sent. Nothing may be written after it.
+    /// Half-close: the peer gets a FIN once what was flushed is out, a flush still going out included, and the read side
+    /// stays open. What was staged and not flushed isn't sent, and nothing may be written after it.
     /// </summary>
     public void ShutdownWrite() => EndWriteSide(records: null, alert: false);
 
     /// <summary>
     /// Sends now: true once all of it is out, or false having parked <paramref name="listener"/>, which the flush's
-    /// completion then calls, on the pool thread that finished it.
+    /// completion calls on the pool thread that finished it.
     /// </summary>
     internal bool TryFlushOrPark(IFlushListener listener)
     {
@@ -70,8 +70,8 @@ public sealed unsafe partial class TcpConnection
     }
 
     /// <summary>
-    /// A pipe writer's completion: what it staged goes out, in the background if the socket is full, or is dropped for a
-    /// faulted one. The end that follows waits behind it.
+    /// A pipe writer's completion: what it staged goes out, in the background if the socket is full, or is dropped when it
+    /// faulted. The end that follows waits behind it.
     /// </summary>
     internal void SendOrDropStaged(bool send)
     {
@@ -214,7 +214,7 @@ public sealed unsafe partial class TcpConnection
         }
     }
 
-    // Pool thread: the sends a parked flush waits for, then the flusher continues here, and an end asked for meanwhile runs.
+    // Pool thread: the sends a parked flush waits for; then the flusher continues here, and an end asked for meanwhile runs.
     private void DeliverFlush()
     {
         try
@@ -284,9 +284,9 @@ public sealed unsafe partial class TcpConnection
     }
 
     /// <summary>
-    /// Ends the writing, once: <paramref name="records"/> (the TLS layer's last ones) after what was flushed, a flush still
-    /// going out included, then the kTLS close_notify if <paramref name="alert"/>, then the FIN. What was staged and not
-    /// flushed is dropped. Over a connection whose write side was aborted, only the FIN.
+    /// Ends the writing, once: <paramref name="records"/> after what was flushed, a flush still going out included, then the
+    /// kTLS close_notify if <paramref name="alert"/>, then the FIN. What was staged and not flushed is dropped; after an
+    /// abort, only the FIN goes.
     /// </summary>
     internal void EndWriteSide(byte[]? records, bool alert)
     {

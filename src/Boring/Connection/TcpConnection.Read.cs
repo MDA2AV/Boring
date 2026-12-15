@@ -1,15 +1,12 @@
 using System.Threading.Tasks.Sources;
 using Boring.Tls;
-using Boring.Utils;
 using static Boring.Native;
 
 namespace Boring;
 
 /// <summary>
-/// The read side, pulled by the reader: <see cref="ReadAsync"/> receives on the caller's own thread while the socket has
-/// data, one pooled buffer per recv, and parks only once it is empty. The reactor's next edge then has the recv made on the
-/// pool, which completes the read there. What arrives is taken with <see cref="TryGetItem"/> and each buffer given back with
-/// <see cref="ReturnBuffer"/>; a connection holds buffers only while its handler holds what was received in them.
+/// The read side, pulled by the reader: <see cref="ReadAsync"/> receives on the caller's thread while the socket has data,
+/// one pooled buffer per recv, and parks once it is empty; the reactor's next edge then has the recv made on the pool.
 /// </summary>
 public sealed unsafe partial class TcpConnection
 {
@@ -23,17 +20,11 @@ public sealed unsafe partial class TcpConnection
     private IRecvListener? _readListener;
     private readonly ReadOperation _readOp;
 
-    /// <summary>When the read waiting now parked, for <see cref="TcpOptions.ReadTimeoutMs"/>.</summary>
+    /// <summary>When the read waiting now parked, for <see cref="ServerOptions.ReadTimeoutMs"/>.</summary>
     internal long ReadParkedMs;
 
     /// <summary>The kernel decrypts what this connection receives (<see cref="TlsSession.KernelRx"/>).</summary>
     internal bool KernelRx;
-
-    /// <summary>
-    /// Always false: reads are pulled, so a handler that falls behind stops the reading and TCP pushes back on the peer,
-    /// rather than a queue overflowing. Kept for code written against ioxide, where it can be true.
-    /// </summary>
-    public bool RecvOverflowed => false;
 
     /// <summary>Nothing more will be received: the peer's FIN, an error, or under kTLS receive its close_notify.</summary>
     internal bool InputEnded => Volatile.Read(ref _inputEnded) != 0;
@@ -44,17 +35,16 @@ public sealed unsafe partial class TcpConnection
     /// <summary>A read waits on the connection.</summary>
     internal bool ReadParked => Volatile.Read(ref _rd) == Parked;
 
-    /// <summary>The size of each receive buffer: <see cref="ServerConfig.RecvBufferSize"/>.</summary>
+    /// <summary>The size of each receive buffer: <see cref="ServerOptions.RecvBufferSize"/>.</summary>
     internal int RecvBufferSize => _buffers.BufferSize;
 
     /// <summary>
-    /// What has arrived, or a wait for more. Take its items with <see cref="TryGetItem"/>, give each buffer back with
+    /// What has arrived, or a wait for more. Take its items with <see cref="TryGetItem"/> and give each buffer back with
     /// <see cref="ReturnBuffer"/>; <see cref="RecvSnapshot.IsClosed"/> says nothing more will come after them.
     /// </summary>
     /// <remarks>
-    /// Each item holds a whole receive buffer however few bytes it carries, so a handler that keeps items across reads,
-    /// waiting for the rest of a message, should copy small ones out and give their buffers back.
-    /// <see cref="TcpConnectionPipeReader"/> does that itself.
+    /// Each item holds a whole receive buffer however few bytes it carries: a handler that keeps items across reads should
+    /// copy small ones out. <see cref="TcpConnectionPipeReader"/> does.
     /// </remarks>
     public ValueTask<RecvSnapshot> ReadAsync()
     {
@@ -66,47 +56,20 @@ public sealed unsafe partial class TcpConnection
     }
 
     /// <summary>The next item of <paramref name="snapshot"/>, in the order it arrived.</summary>
-    public bool TryGetItem(in RecvSnapshot snapshot, out SpscRecvRing.Item item) => _recv.TryDequeue(snapshot.Tail, out item);
+    public bool TryGetItem(in RecvSnapshot snapshot, out RecvItem item) => _recv.TryDequeue(snapshot.Tail, out item);
 
     /// <summary>Gives an item's buffer back, once what it holds is no longer needed.</summary>
-    public void ReturnBuffer(in SpscRecvRing.Item item)
+    public void ReturnBuffer(in RecvItem item)
     {
-        if (item.HasBuffer)
+        if (item.Ptr != null)
         {
             _buffers.Return(item.Bid);
         }
     }
 
-    /// <summary>Takes every item of <paramref name="snapshot"/> as memory; give them back with <see cref="ReturnBuffers"/>.</summary>
-    public UnmanagedMemoryManager[] GetSnapshotMemories(in RecvSnapshot snapshot)
-    {
-        var memories = new List<UnmanagedMemoryManager>();
-        while (TryGetItem(snapshot, out SpscRecvRing.Item item))
-        {
-            if (item.HasBuffer)
-            {
-                memories.Add(item.AsMemoryManager());
-            }
-        }
-        return [.. memories];
-    }
-
-    /// <summary>Gives back the buffers of <see cref="GetSnapshotMemories"/>.</summary>
-    public void ReturnBuffers(UnmanagedMemoryManager[] memories)
-    {
-        foreach (UnmanagedMemoryManager memory in memories)
-        {
-            if (memory.Bid >= 0)
-            {
-                _buffers.Return(memory.Bid);
-            }
-        }
-    }
-
     /// <summary>
     /// What has arrived, now: true with its snapshot, or false having parked <paramref name="listener"/>, which the read's
-    /// completion then calls, on the pool thread that made it. The pipe readers park this way, without a value task of
-    /// the connection's in between.
+    /// completion calls on the pool thread that made it. How the pipe readers wait, without a value task in between.
     /// </summary>
     internal bool TryReadOrPark(IRecvListener listener, out RecvSnapshot snapshot)
     {
@@ -270,7 +233,7 @@ public sealed unsafe partial class TcpConnection
     {
         if (_recv.IsFull)
         {
-            return RecvSome;   // the handler hasn't taken what is queued: nothing more is read until it does
+            return RecvSome;   // nothing more is read until the handler takes what is queued
         }
 
         int bid = _buffers.Rent();
@@ -282,7 +245,7 @@ public sealed unsafe partial class TcpConnection
             nint n = recv(ClientFd, buffer, (nuint)size, 0);
             if (n > 0)
             {
-                _recv.TryEnqueue(new SpscRecvRing.Item { Ptr = buffer, Bid = bid, Len = (int)n, HasBuffer = true });
+                _recv.TryEnqueue(new RecvItem { Ptr = buffer, Bid = bid, Len = (int)n });
 
                 // A full buffer can leave more behind, and after a hang-up a short recv can stop at the FIN: either way no
                 // edge may follow, so the next read tries the socket instead of waiting for one.
@@ -306,7 +269,7 @@ public sealed unsafe partial class TcpConnection
             }
 
             // Under kTLS receive a record that isn't application data stops the recv with EIO; the peer's close_notify
-            // ends the input and leaves the connection, so the handler can still answer.
+            // ends the input but not the connection, so the handler can still answer.
             if (errno == EIO && KernelRx && Ktls.ReadCloseNotify(ClientFd))
             {
                 Volatile.Write(ref _closeNotifyIn, 1);
@@ -317,7 +280,7 @@ public sealed unsafe partial class TcpConnection
         }
     }
 
-    // The connection's own read: the value task ReadAsync hands out, and the pool work item that finishes it.
+    // The value task ReadAsync hands out, and the pool work item that finishes it.
     private sealed class ReadOperation(TcpConnection connection) : IValueTaskSource<RecvSnapshot>, IRecvListener, IThreadPoolWorkItem
     {
         // Inline: the delivery already runs on a pool thread, so the reader continues right there.

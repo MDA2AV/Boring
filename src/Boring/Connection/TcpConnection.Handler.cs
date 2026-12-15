@@ -16,7 +16,7 @@ public sealed partial class TcpConnection
         Task pending;
         try
         {
-            pending = _server.TcpHandle!(this);
+            pending = _server.Handler(this);
         }
         catch (Exception e)
         {

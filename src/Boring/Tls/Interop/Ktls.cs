@@ -4,9 +4,8 @@ using System.Security.Cryptography;
 namespace Boring.Tls;
 
 /// <summary>
-/// Kernel TLS transmit offload: derive the TLS 1.3 record keys from the server traffic secret
-/// (HKDF-Expand-Label) and program them into the socket. After this, plain sends carry
-/// plaintext and the kernel produces the records.
+/// Kernel TLS: derives the TLS 1.3 record keys from a traffic secret (HKDF-Expand-Label) and programs them into the
+/// socket, after which plain sends carry plaintext and the kernel makes the records, or plain receives return plaintext.
 /// </summary>
 internal static unsafe class Ktls
 {
@@ -21,16 +20,9 @@ internal static unsafe class Ktls
     private const ushort TLS_CIPHER_AES_GCM_128 = 51;
     private const byte TLS_RECORD_TYPE_ALERT = 21;
 
-    [DllImport("libc", SetLastError = true)]
-    private static extern int setsockopt(int fd, int level, int optname, void* optval, uint optlen);
-
-    private const int ENOENT = 2;
-    private const int ENOTCONN = 107;
-
     /// <summary>
-    /// Throws unless this process can put the kernel's tls ULP on a socket, as <see cref="Attach"/> does after each
-    /// handshake. TCP_ULP on an unconnected socket finds the module, loading it if the caller may, then refuses with
-    /// ENOTCONN; ENOENT means there is none.
+    /// Throws unless this process can put the tls ULP on a socket. On an unconnected socket TCP_ULP finds the module,
+    /// loading it if it may, then refuses with ENOTCONN; ENOENT means there is none.
     /// </summary>
     public static void EnsureAvailable()
     {
@@ -46,7 +38,7 @@ internal static unsafe class Ktls
             ReadOnlySpan<byte> ulp = "tls"u8;
             fixed (byte* p = ulp)
             {
-                errno = setsockopt(fd, SOL_TCP, TCP_ULP, p, 3) == 0 ? 0 : Marshal.GetLastPInvokeError();
+                errno = Native.setsockopt(fd, SOL_TCP, TCP_ULP, p, 3) == 0 ? 0 : Native.Errno;
             }
         }
         finally
@@ -54,7 +46,7 @@ internal static unsafe class Ktls
             Native.close(fd);
         }
 
-        if (errno is not (0 or ENOTCONN))
+        if (errno is not (0 or Native.ENOTCONN))
         {
             throw new IOException(
                 $"KernelTx needs the kernel's 'tls' module, which this process cannot use (TCP_ULP: errno {errno}). "
@@ -63,40 +55,33 @@ internal static unsafe class Ktls
     }
 
     /// <summary>
-    /// Puts the kernel's tls ULP on an accepted socket, for <see cref="EnableTx"/> and <see cref="EnableRx"/> to program.
-    /// Until they do, the socket carries bytes as it did. False when the socket has left ESTABLISHED, which net/tls
-    /// refuses with ENOTCONN: its peer's FIN is already in (CLOSE_WAIT), or it was reset or shut down. That is the peer's
-    /// doing, not the module's, and the connection can keep BoringSSL: a socket in CLOSE_WAIT still sends.
+    /// Puts the tls ULP on an accepted socket, which carries bytes as before until a direction is programmed. False when
+    /// the socket has left ESTABLISHED (its peer's FIN is in, or it was reset): the connection keeps BoringSSL.
     /// </summary>
-    /// <remarks>
-    /// Refused or not, the attempt takes zero-copy from the socket: the kernel clears SOCK_SUPPORT_ZC before it asks
-    /// net/tls, so SEND_ZC fails on it from here with EOPNOTSUPP.
-    /// </remarks>
     public static bool Attach(int fd)
     {
         int errno;
         ReadOnlySpan<byte> ulp = "tls"u8;
         fixed (byte* p = ulp)
         {
-            errno = setsockopt(fd, SOL_TCP, TCP_ULP, p, 3) == 0 ? 0 : Marshal.GetLastPInvokeError();
+            errno = Native.setsockopt(fd, SOL_TCP, TCP_ULP, p, 3) == 0 ? 0 : Native.Errno;
         }
 
         if (errno == 0)
         {
             return true;
         }
-        if (errno == ENOTCONN)
+        if (errno == Native.ENOTCONN)
         {
             return false;
         }
 
-        // Only ENOENT means the module. EnsureAvailable found it at Start, so it has gone since.
-        throw new IOException(errno == ENOENT
+        throw new IOException(errno == Native.ENOENT
             ? $"kTLS: TCP_ULP failed (errno {errno}); is the 'tls' kernel module available?"
             : $"kTLS: TCP_ULP failed (errno {errno})");
     }
 
-    /// <summary>tls12_crypto_info_aes_gcm_128 - the layout the kernel expects (40 bytes).</summary>
+    /// <summary>tls12_crypto_info_aes_gcm_128, as the kernel lays it out (40 bytes).</summary>
     [StructLayout(LayoutKind.Sequential, Pack = 1)]
     private struct CryptoInfoAesGcm128
     {
@@ -109,37 +94,27 @@ internal static unsafe class Ktls
     }
 
     /// <summary>
-    /// Enable kTLS RX with keys derived from the TLS 1.3 <b>client</b> traffic secret, so the kernel
-    /// decrypts inbound records and an ordinary recv returns plaintext.
+    /// The kernel decrypts from here, with keys from the client traffic secret. <paramref name="recordSequence"/> counts
+    /// the records the handshake already consumed: the sequence number is part of the nonce, so a wrong one fails every record.
     /// </summary>
-    /// <param name="recordSequence">
-    /// How many application-data records the client has already sent that BoringSSL consumed during
-    /// the handshake. This is the one thing that cannot be guessed: the sequence number is part of
-    /// the AEAD nonce, so starting the kernel at the wrong one makes every record fail to
-    /// authenticate. The client's first request routinely rides in with its Finished flight, and
-    /// those records are gone from the socket by the time we get here.
-    /// </param>
     public static void EnableRx(int fd, byte[] clientTrafficSecret, ulong recordSequence)
         => Program(fd, TLS_RX, "TLS_RX", clientTrafficSecret, recordSequence);
 
-    /// <summary>Enable kTLS TX with keys derived from the TLS 1.3 server traffic secret.</summary>
-    /// <remarks>
-    /// On a socket <see cref="Attach"/> took, and before RX: a socket with RX enabled and TX not
-    /// would send cleartext.
-    /// </remarks>
+    /// <summary>
+    /// The kernel encrypts from here, at record sequence 0: with session tickets off, no server record went out under the
+    /// application key before. Before EnableRx: a socket receiving through the kernel and not sending through it would
+    /// send cleartext.
+    /// </summary>
     public static void EnableTx(int fd, byte[] serverTrafficSecret)
-        // Record sequence 0: session tickets are disabled under kTLS, so no server record went out
-        // under the application traffic key before the handoff.
         => Program(fd, TLS_TX, "TLS_TX", serverTrafficSecret, recordSequence: 0);
 
     /// <summary>
-    /// Reads the record a kTLS RX socket's recv stopped at with EIO, one that isn't application data: true when it is the
-    /// peer's close_notify. A plain recv leaves it at the head of the socket, so this doesn't wait; the control message
-    /// carries its type.
+    /// Reads the record a kTLS receive stopped at with EIO, which isn't application data: true when it is the peer's
+    /// close_notify. The record's type comes in a control message.
     /// </summary>
     public static bool ReadCloseNotify(int fd)
     {
-        byte* alert = stackalloc byte[3];   // one byte past an alert: a record that holds more isn't one
+        byte* alert = stackalloc byte[3];   // a byte past an alert: a record holding more isn't one
 
         const int cmsgSpace = 24;   // CMSG_SPACE(1)
         byte* control = stackalloc byte[cmsgSpace];
@@ -165,17 +140,7 @@ internal static unsafe class Ktls
             && alert[1] == 0;                                  // description: close_notify
     }
 
-    /// <summary>
-    /// Derives the AES-128-GCM key material from a TLS 1.3 traffic secret and programs it into one
-    /// direction of the socket.
-    /// </summary>
-    /// <remarks>
-    /// One body for both directions, because they only ever differed in two things: which
-    /// direction to program, and whether the record sequence is non-zero. Everything else - the two
-    /// HKDF expansions, the layout of the crypto info, and above all the zeroing of every copy of
-    /// the key material in the finally - was written twice, which is one place too many for a
-    /// routine that handles keys.
-    /// </remarks>
+    // Both directions: derive the AES-128-GCM key and nonce, program them, and zero every copy of the key material.
     private static void Program(int fd, int optname, string what, byte[] trafficSecret, ulong recordSequence)
     {
         byte[] key = ExpandLabel(trafficSecret, "key", 16);
@@ -193,20 +158,18 @@ internal static unsafe class Ktls
             for (int i = 0; i < 4; i++) info.Salt[i] = nonce[i];      // nonce[0..4]
             for (int i = 0; i < 8; i++) info.Iv[i] = nonce[4 + i];    // nonce[4..12]
 
-            // Big-endian, like everything else on the wire.
             for (int i = 0; i < 8; i++)
             {
-                info.RecSeq[i] = (byte)(recordSequence >> ((7 - i) * 8));
+                info.RecSeq[i] = (byte)(recordSequence >> ((7 - i) * 8));   // big-endian
             }
 
-            if (setsockopt(fd, SOL_TLS, optname, &info, (uint)sizeof(CryptoInfoAesGcm128)) != 0)
+            if (Native.setsockopt(fd, SOL_TLS, optname, &info, (uint)sizeof(CryptoInfoAesGcm128)) != 0)
             {
-                throw new IOException($"kTLS: {what} failed (errno {Marshal.GetLastPInvokeError()})");
+                throw new IOException($"kTLS: {what} failed (errno {Native.Errno})");
             }
         }
         finally
         {
-            // The keys are in the kernel now - don't leave copies on the heap/stack.
             CryptographicOperations.ZeroMemory(key);
             CryptographicOperations.ZeroMemory(nonce);
             CryptographicOperations.ZeroMemory(trafficSecret);
@@ -216,13 +179,13 @@ internal static unsafe class Ktls
     }
 
     /// <summary>
-    /// Sends the kTLS close_notify alert: a sendmsg whose cmsg makes its record an alert, so the kernel seals it with the
-    /// session's keys. False when the socket had no room, or the connection is gone: the FIN then goes without it.
+    /// Sends the close_notify through the kernel, which seals it with the session's keys. False when the socket had no room
+    /// or the connection is gone: the FIN then goes without it.
     /// </summary>
     public static bool SendCloseNotify(int fd) => Native.sendmsg(fd, (Native.msghdr*)CloseNotifyMsg, Native.MSG_NOSIGNAL | Native.MSG_DONTWAIT) == 2;
 
-    /// <summary>The kTLS close_notify alert as a msghdr. One for the process, never freed: the kernel only reads it.</summary>
-    internal static readonly nint CloseNotifyMsg = BuildCloseNotifyMsg();
+    // The close_notify as a msghdr, built once for the process and never freed: the kernel only reads it.
+    private static readonly nint CloseNotifyMsg = BuildCloseNotifyMsg();
 
     private static nint BuildCloseNotifyMsg()
     {
@@ -249,7 +212,7 @@ internal static unsafe class Ktls
         return (nint)block;
     }
 
-    /// <summary>RFC 8446 HKDF-Expand-Label with an empty context.</summary>
+    // RFC 8446 HKDF-Expand-Label, with an empty context.
     private static byte[] ExpandLabel(byte[] secret, string label, int length)
     {
         string full = "tls13 " + label;
@@ -258,7 +221,7 @@ internal static unsafe class Ktls
         info[1] = (byte)length;
         info[2] = (byte)full.Length;
         for (int i = 0; i < full.Length; i++) info[3 + i] = (byte)full[i];
-        info[^1] = 0;   // empty context
+        info[^1] = 0;
 
         return HKDF.Expand(HashAlgorithmName.SHA256, secret, length, info);
     }

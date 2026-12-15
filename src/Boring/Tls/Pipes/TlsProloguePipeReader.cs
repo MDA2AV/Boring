@@ -4,43 +4,27 @@ using System.IO.Pipelines;
 namespace Boring.Tls;
 
 /// <summary>
-/// Bridges the one gap kTLS RX leaves: plaintext the <i>handshake</i> decrypted lives in the
-/// session, not in the receive buffers, so a reader that only knows about those would never yield it.
-///
-/// The client's first request routinely rides in with its Finished flight - for HTTP/2 that is the
-/// connection preface, so it is the common case rather than an edge one. Miss it and the peer waits
-/// forever on a response to a request the server dropped.
-///
-/// This serves that carry first, then <b>gets out of the way</b>: once the caller has consumed past
-/// it, every later read delegates straight to <c>inner</c> with no copy and no
-/// bookkeeping. It is a startup detour, not a pump.
+/// Under kTLS receive: serves the plaintext the handshake decrypted, which lives in the session rather than the receive
+/// buffers, then gets out of the way. Once the caller has consumed past it, every read goes straight to the reader it wraps.
 /// </summary>
-/// <remarks>One reader at a time, on any thread, as the pipe it fronts allows: the dual pipe hands it to whoever reads.</remarks>
+/// <remarks>One reader at a time, on any thread.</remarks>
 public sealed class TlsProloguePipeReader : PipeReader
 {
-    /// <summary>
-    /// How far the carry may grow before the connection is faulted. While the carry is live this
-    /// class copies received bytes into it and hands their buffers straight back, so recv never
-    /// stalls - there is no backpressure on this path at all, unlike the BoringSSL column where the
-    /// inbound Pipe's pause threshold applies. A peer that sends a partial head and then dribbles
-    /// forever kept a caller examining without consuming, and the carry grew for the life of the
-    /// connection. Generous next to the 64 KB the BoringSSL column pauses at, because a legitimate
-    /// caller does examine a whole request head without consuming it - but bounded.
-    /// </summary>
+    // While the carry is live, received bytes are copied into it and their buffers given back, so nothing pushes back on
+    // the peer: a reader that examines without consuming is faulted past this.
     private const int MaxCarryBytes = 1 << 20;
 
     private readonly PipeReader _inner;
-    private readonly TlsSession? _session;   // a TLS pipe's under kTLS receive: its cancel ends the TLS layer first
+    private readonly TlsSession? _session;   // a TLS pipe's: its cancel ends the TLS layer first
 
     private byte[] _carry;
     private int _length;
     private int _consumed;
-    private bool _needMore;         // the caller examined the whole carry without consuming it all
-    private bool _drained;      // the carry is gone; pure delegation from here
+    private bool _needMore;         // the caller examined the whole carry without consuming all of it
+    private bool _drained;          // the carry is gone: pure delegation from here
     private bool _completed;
-    private bool _innerCompleted;   // an inner read reported the peer gone; the carry paths report it too
+    private bool _innerCompleted;   // an inner read reported the peer gone
 
-    // TlsConnectionDualPipe's reader under kTLS receive: a cancel ends the TLS layer before the connection.
     internal TlsProloguePipeReader(PipeReader inner, ReadOnlySpan<byte> prologue, TlsSession session)
         : this(inner, prologue)
     {
@@ -63,18 +47,17 @@ public sealed class TlsProloguePipeReader : PipeReader
         _length = prologue.Length;
     }
 
-    /// <summary>True once this is a pass-through and costs nothing.</summary>
+    /// <summary>True once this is a pass-through.</summary>
     public bool Drained => _drained;
 
-    // Not async: an async pass-through allocates its state machine on every read that has to wait.
+    // Not async: an async pass-through would allocate a state machine for every read that waits.
     public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default) =>
         _drained ? _inner.ReadAsync(cancellationToken) : ReadCarryAsync(cancellationToken);
 
     private async ValueTask<ReadResult> ReadCarryAsync(CancellationToken cancellationToken)
     {
-        // Unconsumed carry first - unless the caller already examined it all without consuming,
-        // which per the PipeReader contract means it needs MORE bytes to make progress. Handing the
-        // identical buffer back would spin that caller hot forever.
+        // The unconsumed carry first, unless the caller examined all of it: then it needs more, and the same buffer again
+        // would spin it.
         if (_consumed < _length && !_needMore)
         {
             return new ReadResult(Sequence(), isCanceled: false, isCompleted: _innerCompleted);
@@ -103,7 +86,6 @@ public sealed class TlsProloguePipeReader : PipeReader
             return true;
         }
 
-        // The caller needs more than the carry; see whether the inner reader has it right now.
         if (_inner.TryRead(out ReadResult next))
         {
             _needMore = false;
@@ -128,14 +110,9 @@ public sealed class TlsProloguePipeReader : PipeReader
             return;
         }
 
-        // Single segment while the carry is live, and its positions carry the ABSOLUTE offset into
-        // the backing array - a sequence built over carry[9..] reports Start.GetInteger() == 9, not
-        // 0 - so this is an assignment. Adding it would double-count every partial consume after
-        // the first and silently skip the bytes in between.
+        // One segment over the carry array, whose positions are offsets into the array itself: an assignment, not a sum.
         _consumed = consumed.GetInteger();
 
-        // Examined to the end without consuming everything = "wake me when there is MORE". The
-        // next read must pull from the connection and append, not replay the same bytes.
         _needMore = _consumed < _length && examined.GetInteger() >= _length;
 
         if (_consumed < _length)
@@ -143,16 +120,10 @@ public sealed class TlsProloguePipeReader : PipeReader
             return;
         }
 
-        // Fully consumed. Release the carry and become a pass-through; anything that arrives from
-        // here on is the receive buffers the inner reader hands out directly.
-        Release();
+        Release();   // all consumed: a pass-through from here
     }
 
-    /// <summary>
-    /// Passes the cancel to the reader this wraps. Over a connection, that is <see cref="TcpConnectionPipeReader"/>, whose
-    /// cancel aborts the connection. The reader of a TLS pipe ends the TLS layer first: a close_notify after what was
-    /// flushed, then the abort, whose FIN follows it.
-    /// </summary>
+    /// <summary>A TLS pipe's reader ends the TLS layer first; otherwise the cancel goes to the reader this wraps.</summary>
     public override void CancelPendingRead()
     {
         if (_session is not null)
@@ -187,8 +158,6 @@ public sealed class TlsProloguePipeReader : PipeReader
             return;
         }
 
-        // Compact first: the consumed prefix is dead weight and this only happens while the
-        // prologue is still being worked through.
         if (_consumed > 0)
         {
             _carry.AsSpan(_consumed, _length - _consumed).CopyTo(_carry);
@@ -198,10 +167,6 @@ public sealed class TlsProloguePipeReader : PipeReader
 
         if (_length + extra > MaxCarryBytes)
         {
-            // Faulting rather than silently growing. The BoringSSL column would simply stop reading
-            // here, but the receive buffers behind these bytes have already been handed back, so there
-            // is nothing left to apply backpressure with - the only honest answers are to bound it
-            // or to keep buffering, and this transport does not get to keep buffering.
             throw new IOException(
                 $"the handshake carry reached {MaxCarryBytes} bytes without the reader consuming any of it; "
                 + "refusing to buffer more");

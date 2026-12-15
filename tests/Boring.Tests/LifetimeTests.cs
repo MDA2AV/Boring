@@ -2,7 +2,6 @@ using System.IO.Pipelines;
 using System.Net.Sockets;
 using System.Reflection;
 using System.Text;
-using Boring.Utils;
 
 namespace Boring.Tests;
 
@@ -135,7 +134,7 @@ internal static class LifetimeTests
                 while (true)
                 {
                     RecvSnapshot snapshot = await connection.ReadAsync();
-                    while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+                    while (connection.TryGetItem(snapshot, out RecvItem item))
                     {
                         received.Append(Encoding.ASCII.GetString(item.AsSpan()));
                         connection.ReturnBuffer(in item);
@@ -332,9 +331,9 @@ internal static class LifetimeTests
     internal static int Drop(TcpConnection connection, in RecvSnapshot snapshot)
     {
         int total = 0;
-        while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+        while (connection.TryGetItem(snapshot, out RecvItem item))
         {
-            total += item.Len;
+            total += item.Length;
             connection.ReturnBuffer(in item);
         }
         return total;

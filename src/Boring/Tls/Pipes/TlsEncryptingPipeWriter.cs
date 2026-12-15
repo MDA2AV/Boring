@@ -5,17 +5,12 @@ using System.Threading.Tasks.Sources;
 namespace Boring.Tls;
 
 /// <summary>
-/// The write half when the kernel is <b>not</b> encrypting: plaintext is staged here, BoringSSL turns it into records on
-/// flush, and the records go into the connection's write buffer.
-///
-/// The counterpart is <see cref="TcpConnectionPipeWriter"/>, which is what a kTLS-TX connection uses - there, plaintext goes
-/// straight into the buffer and the kernel makes the records on send. This class is the entire difference between the two
-/// worlds on the write side, and the reason <see cref="TlsConnectionDualPipe"/> can be a composer rather than a hierarchy.
+/// The write half when BoringSSL encrypts: plaintext is staged here, sealed into records on flush, and the records go into
+/// the connection's write buffer. (Under kTLS transmit, <see cref="TcpConnectionPipeWriter"/> is used instead.)
 /// </summary>
 /// <remarks>
-/// The staging buffer is the copy kTLS avoids. SSL_write needs the plaintext contiguously, so it cannot be handed the
-/// connection's buffer directly - but BIO_read afterwards writes the records straight into it, so there is exactly one extra
-/// pass over the bytes, not two. Encrypting takes the session's lock, so a reader can decrypt beside it on another thread.
+/// SSL_write needs the plaintext contiguous, hence the staging buffer: one copy more than kTLS. Encrypting takes the
+/// session's lock, so a reader can decrypt beside it on another thread.
 /// </remarks>
 public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<FlushResult>, IFlushListener
 {
@@ -26,7 +21,6 @@ public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<Flush
     private int _staged;
     private int _completed;
 
-    // One flush at a time, so one reused completion serves every flush that has to wait.
     private ManualResetValueTaskSourceCore<FlushResult> _core = new() { RunContinuationsAsynchronously = false };
 
     public TlsEncryptingPipeWriter(TcpConnection connection, TlsSession session)
@@ -61,9 +55,8 @@ public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<Flush
     }
 
     /// <summary>
-    /// Encrypts and sends what was written. <paramref name="cancellationToken"/> is ignored: to end a wait, abort the
-    /// connection (<see cref="CancelPendingFlush"/> or <see cref="TcpConnection.Abort()"/>). After <see cref="Complete"/> it
-    /// sends nothing and returns completed, as a <see cref="Pipe"/>'s writer does.
+    /// Encrypts and sends what was written. <paramref name="cancellationToken"/> is ignored: to end a wait, cancel or abort
+    /// the connection. After <see cref="Complete"/> it sends nothing and returns completed.
     /// </summary>
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
@@ -74,7 +67,7 @@ public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<Flush
 
         if (_staged > 0)
         {
-            _tls.WriteEncrypted(_conn, _staging.AsSpan(0, _staged));
+            _tls.WriteEncrypted(_staging.AsSpan(0, _staged));
             _staged = 0;
         }
 
@@ -90,17 +83,13 @@ public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<Flush
 
     void IFlushListener.OnFlushDone() => _core.SetResult(new FlushResult(isCanceled: false, Completed || _conn.IsClosed));
 
-    /// <summary>
-    /// Ends the connection as TLS asks: a flush or read waiting on it ends as closed, then a close_notify after what was
-    /// flushed, nothing more encrypted, and the FIN after the close_notify.
-    /// </summary>
+    /// <summary>Ends the connection as TLS asks: what waits ends as closed, then a close_notify after what was flushed, then the FIN.</summary>
     public override void CancelPendingFlush() => _tls.CancelEnd();
 
     /// <summary>
-    /// Ends the writing: what was written and not flushed is encrypted and goes out, then a close_notify, then the FIN,
-    /// behind any flush still out; the read side stays open. A faulted completion drops what was staged and sends no
-    /// close_notify, so a failure isn't dressed up as a whole answer: the FIN, after the fatal alert BoringSSL made if a
-    /// client record failed to decrypt.
+    /// Ends the writing: what was written and not flushed is encrypted and goes out, then a close_notify and the FIN,
+    /// behind any flush still out; the read side stays open. A faulted completion sends neither what was staged nor a
+    /// close_notify, so a failure isn't dressed up as a whole answer.
     /// </summary>
     public override void Complete(Exception? exception = null)
     {
@@ -123,8 +112,6 @@ public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<Flush
 
     private bool Completed => Volatile.Read(ref _completed) != 0;
 
-    // After Complete the staging buffer is back in the pool and the session may already be disposed: fail as a managed
-    // exception on the offending caller.
     private void ThrowIfCompleted()
     {
         if (Completed)
@@ -141,8 +128,7 @@ public sealed class TlsEncryptingPipeWriter : PipeWriter, IValueTaskSource<Flush
             return;
         }
 
-        // A TLS record carries at most 16 KiB of plaintext, but a caller may stage far more than one record before
-        // flushing - SSL_write splits it into records itself.
+        // More than a record may be staged before a flush: SSL_write splits it into records itself.
         int size = Math.Max(_staging.Length * 2, _staged + want);
         byte[] grown = ArrayPool<byte>.Shared.Rent(size);
         _staging.AsSpan(0, _staged).CopyTo(grown);

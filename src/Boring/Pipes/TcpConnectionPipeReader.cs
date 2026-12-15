@@ -1,35 +1,31 @@
 using System.Buffers;
 using System.IO.Pipelines;
 using System.Threading.Tasks.Sources;
-using Boring.Utils;
 
 namespace Boring;
 
 /// <summary>
-/// Adapts the raw <see cref="TcpConnection"/> read API to a <see cref="PipeReader"/>, allocation-free at steady state: a
-/// read that waits parks this reader on the connection itself (no async state machine, and no second value-task source in
-/// between), received buffers live in pooled segments on a persistent chain, and consumption trims the chain's front,
-/// giving each buffer back as it is passed. Honors <c>examined</c>: when everything held has been examined, ReadAsync waits
-/// for new bytes instead of returning the same data again.
+/// A <see cref="PipeReader"/> over a connection's receive buffers, allocation-free at steady state: a read that waits parks
+/// this reader on the connection itself, the buffers are segments of a chain, and consuming gives each back as it is
+/// passed. Honors <c>examined</c>: with everything examined, a read waits for new bytes.
 /// </summary>
 /// <remarks>
 /// One reader at a time, on any thread. A read that fits in the room left in the last held buffer is copied there and its
-/// own buffer given back at once, so what this reader holds is bounded by the bytes it holds, not by the number of reads
-/// they arrived in: a peer trickling a header a byte per segment pins one buffer, not one per byte.
+/// buffer given back at once, so a peer trickling bytes into a read that isn't consumed pins one buffer, not one per byte.
 /// </remarks>
 public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSource<ReadResult>, IRecvBufferHolder, IRecvListener
 {
     // One pooled object per held buffer: sequence segment, reusable memory manager, and the item to give back.
     private sealed class Slice : ReadOnlySequenceSegment<byte>
     {
-        public readonly UnmanagedMemoryManager Manager = new(null, 0);
-        public SpscRecvRing.Item Item;
+        public readonly UnmanagedMemoryManager Manager = new();
+        public RecvItem Item;
         public Slice? NextSlice;
 
-        public void Set(in SpscRecvRing.Item item)
+        public void Set(in RecvItem item)
         {
             Item = item;
-            Manager.Reset(item.Ptr, item.Len, item.Bid);
+            Manager.Reset(item.Ptr, item.Len);
             Memory = Manager.Memory;
             Next = null;
             NextSlice = null;
@@ -43,9 +39,8 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
             NextSlice = next;
         }
 
-        // The tail only, between the caller's reads: copies a later read into the rest of this slice's buffer, when it
-        // fits, and grows the slice over it.
-        public bool TryAppend(in SpscRecvRing.Item item, int bufferSize)
+        // The tail only, between the caller's reads: copies a later read into the rest of this slice's buffer, if it fits.
+        public bool TryAppend(in RecvItem item, int bufferSize)
         {
             int length = Item.Len;
             if (bufferSize - length < item.Len)
@@ -55,7 +50,7 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
 
             new ReadOnlySpan<byte>(item.Ptr, item.Len).CopyTo(new Span<byte>(Item.Ptr + length, item.Len));
             Item.Len = length + item.Len;
-            Manager.Reset(Item.Ptr, Item.Len, Item.Bid);
+            Manager.Reset(Item.Ptr, Item.Len);
             Memory = Manager.Memory;
             return true;
         }
@@ -64,8 +59,8 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
     private readonly TcpConnection _conn;
     private readonly int _bufferSize;   // each received item's buffer, whatever it holds
 
-    // Held slices, oldest first. _headConsumed is the consumed prefix of the head slice; consumption never mutates
-    // segments, it moves the sequence start. Ingest may grow the tail over a small read that follows it.
+    // Held slices, oldest first. _headConsumed is the consumed prefix of the head slice: consuming moves the sequence's
+    // start rather than changing segments.
     private Slice? _head;
     private Slice? _tail;
     private int _headConsumed;
@@ -91,12 +86,9 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
         _conn.BufferHolder = this;
     }
 
-    /// <summary>Whether the connection is still the one this reader was made for: it hasn't been released.</summary>
-    public bool IsValid() => _conn.IsLive;
-
     /// <summary>
     /// What the connection has received, or a wait for more. <paramref name="cancellationToken"/> is ignored: to end a
-    /// wait, abort the connection (<see cref="CancelPendingRead"/> or <see cref="TcpConnection.Abort()"/>).
+    /// wait, abort the connection.
     /// </summary>
     public override ValueTask<ReadResult> ReadAsync(CancellationToken cancellationToken = default)
     {
@@ -108,8 +100,7 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
             return new ValueTask<ReadResult>(BuildResult());
         }
 
-        // Everything held was examined: wait for new bytes. A park resets the core first (OnParking), so the version is
-        // read after it.
+        // Everything held was examined: wait for new bytes. Parking resets the core, so the version is read after.
         while (true)
         {
             if (!_conn.TryReadOrPark(this, out RecvSnapshot snapshot))
@@ -133,7 +124,7 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
         }
     }
 
-    // The parked read completed: on the pool thread that made the recv, or on the thread that ended the connection.
+    // On the pool thread that made the recv, or the thread that ended the connection.
     void IRecvListener.OnRecvReady(RecvSnapshot snapshot)
     {
         if (!Ingest(snapshot) && !_connectionClosed)
@@ -169,20 +160,15 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
     {
         bool any = false;
 
-        while (_conn.TryGetItem(snapshot, out SpscRecvRing.Item item))
+        while (_conn.TryGetItem(snapshot, out RecvItem item))
         {
-            if (!item.HasBuffer)
-            {
-                continue;
-            }
             if (_completed)
             {
                 _conn.ReturnBuffer(in item);   // a reader done with: nobody will read it
                 continue;
             }
 
-            // Room left behind the last read takes this one, and its buffer goes back now. Otherwise a caller waiting
-            // for the rest of a message, examining all and consuming none, would hold a whole buffer per read.
+            // Room left behind the last read takes this one, and its buffer goes back now.
             if (_tail is not null && _tail.TryAppend(in item, _bufferSize))
             {
                 _conn.ReturnBuffer(in item);
@@ -252,9 +238,8 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
         long consumedBytes;
         long examinedBytes;
 
-        // One slice held, the common case, and both positions on it, from the result whose sequence starts there: each
-        // offset is the index less what was already consumed, without GetOffset. Anything else takes GetOffset, which
-        // refuses an index the sequence does not hold.
+        // The common case, one slice with both positions on it: each offset is its index less what was consumed already.
+        // Anything else takes GetOffset, which refuses a position the sequence doesn't hold.
         Slice head = _head;
         uint unconsumed = unchecked((uint)(head.Memory.Length - _headConsumed));
         uint consumedIndex = unchecked((uint)(consumed.GetInteger() - _headConsumed));
@@ -271,8 +256,8 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
         }
         else
         {
-            // GetOffset measures from the start segment, not the sequence's logical start: rebase by the sequence start, so
-            // a head slice already partly consumed doesn't over-count.
+            // GetOffset counts from the start segment, not the sequence's start: rebased, so a partly consumed head
+            // doesn't over-count.
             long startOffset = _lastSequence.GetOffset(_lastSequence.Start);
             consumedBytes = _lastSequence.GetOffset(consumed) - startOffset;
             examinedBytes = _lastSequence.GetOffset(examined) - startOffset;
@@ -330,8 +315,8 @@ public sealed unsafe class TcpConnectionPipeReader : PipeReader, IValueTaskSourc
 
     void IRecvBufferHolder.ReleaseHeldBuffers() => ReleaseHeld();
 
-    // Gives every held buffer back and forgets the chain. Idempotent: Complete, then the connection's end, return each
-    // buffer once. Terminal, so a reader kept past its handler fails instead of reading on.
+    // Gives every held buffer back, once, whether Complete or the connection's end calls it first. Terminal: a reader
+    // kept past its handler fails instead of reading on.
     private void ReleaseHeld()
     {
         _completed = true;

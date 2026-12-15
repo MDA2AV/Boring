@@ -104,13 +104,13 @@ internal static class BufferTests
             var sizes = new TaskCompletionSource<(int AtAccept, int AfterSmall, int AfterLarge)>(TaskCreationOptions.RunContinuationsAsynchronously);
             Server server = Servers.Start(async connection =>
             {
-                int atAccept = connection.WriteBufferSize;
+                int atAccept = connection.WriteBufferLength;
                 connection.Write("small"u8);
                 await connection.FlushAsync();
-                int afterSmall = connection.WriteBufferSize;
+                int afterSmall = connection.WriteBufferLength;
                 connection.Write(new byte[8 << 20]);
                 await connection.FlushAsync();
-                sizes.SetResult((atAccept, afterSmall, connection.WriteBufferSize));
+                sizes.SetResult((atAccept, afterSmall, connection.WriteBufferLength));
             });
 
             using Socket socket = Client.Connect(server);

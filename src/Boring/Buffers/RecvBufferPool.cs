@@ -1,12 +1,11 @@
 using System.Runtime.InteropServices;
 
-namespace Boring.Utils;
+namespace Boring;
 
 /// <summary>
 /// Fixed-size native receive buffers, rented by whichever thread receives and returned by whichever thread is done with
-/// them. Each thread keeps a few of its own, so the common case, a pool thread that receives and then runs the handler
-/// that returns the buffer, takes no lock; the rest wait in a shared depot. A connection holds buffers only while its
-/// handler holds what was received in them, so an idle connection holds none.
+/// them. Each thread keeps a few of its own, so a pool thread that receives and then runs the handler that returns the
+/// buffer takes no lock; the rest wait in a shared depot. Slabs are only freed with the pool.
 /// </summary>
 internal sealed unsafe class RecvBufferPool : IDisposable
 {

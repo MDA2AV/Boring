@@ -5,14 +5,10 @@ using Boring.Tls;
 namespace Boring;
 
 /// <summary>
-/// Adapts the <see cref="TcpConnection"/> write API to a <see cref="PipeWriter"/>. Writes go straight into the connection's
-/// buffer, and a flush that waits parks this writer on the connection itself instead of an async state machine or a second
-/// value-task source, so the adapter allocates nothing at steady state.
+/// A <see cref="PipeWriter"/> over a connection's write buffer, allocation-free at steady state: writes go straight into
+/// the buffer, and a flush that waits parks this writer on the connection itself.
 /// </summary>
-/// <remarks>
-/// <see cref="Complete"/> ends the writing on the socket, as completing a <see cref="Pipe"/>'s writer ends what its reader
-/// gets: what was written goes out, the FIN after it, and the read side stays open. One writer at a time, on any thread.
-/// </remarks>
+/// <remarks>One writer at a time, on any thread.</remarks>
 public sealed class TcpConnectionPipeWriter : PipeWriter, IValueTaskSource<FlushResult>, IFlushListener
 {
     private readonly TcpConnection _conn;
@@ -28,16 +24,13 @@ public sealed class TcpConnectionPipeWriter : PipeWriter, IValueTaskSource<Flush
     {
     }
 
-    // TlsConnectionDualPipe's writer under kTLS transmit: the kernel makes the records, Complete sends a close_notify ahead
-    // of the FIN, and a cancel ends the TLS layer before the connection.
+    // TlsConnectionDualPipe's writer under kTLS transmit: Complete sends a close_notify before the FIN, and a cancel ends
+    // the TLS layer before the connection.
     internal TcpConnectionPipeWriter(TcpConnection connection, TlsSession? tls)
     {
         _conn = connection ?? throw new ArgumentNullException(nameof(connection));
         _tls = tls;
     }
-
-    /// <summary>Whether the connection is still the one this writer was made for: it hasn't been released.</summary>
-    public bool IsValid() => _conn.IsLive;
 
     public override bool CanGetUnflushedBytes => true;
 
@@ -62,10 +55,7 @@ public sealed class TcpConnectionPipeWriter : PipeWriter, IValueTaskSource<Flush
         _unflushed += bytes;
     }
 
-    /// <summary>
-    /// Sends what was written. <paramref name="cancellationToken"/> is ignored: to end a wait, abort the connection
-    /// (<see cref="CancelPendingFlush"/> or <see cref="TcpConnection.Abort()"/>).
-    /// </summary>
+    /// <summary>Sends what was written. <paramref name="cancellationToken"/> is ignored: to end a wait, abort the connection.</summary>
     public override ValueTask<FlushResult> FlushAsync(CancellationToken cancellationToken = default)
     {
         if (Completed)
@@ -80,19 +70,18 @@ public sealed class TcpConnectionPipeWriter : PipeWriter, IValueTaskSource<Flush
             return new ValueTask<FlushResult>(new FlushResult(isCanceled: false, isCompleted: Completed || _conn.IsClosed));
         }
 
-        // The park reset the core first (OnParking), so the version is read after it.
+        // Parking reset the core, so the version is read after.
         return new ValueTask<FlushResult>(this, _core.Version);
     }
 
     void IFlushListener.OnParking() => _core.Reset();
 
-    // The parked flush completed: on the pool thread that sent the rest, or on the thread that ended the connection.
+    // On the pool thread that sent the rest, or the thread that ended the connection.
     void IFlushListener.OnFlushDone() => _core.SetResult(new FlushResult(isCanceled: false, Completed || _conn.IsClosed));
 
     /// <summary>
-    /// Aborts the connection (<see cref="TcpConnection.Abort()"/>): a flush waiting on it ends with the connection closed.
-    /// The writer of a TLS pipe under kTLS transmit ends the TLS layer first: a close_notify after what was flushed, then
-    /// the FIN.
+    /// Aborts the connection: a flush waiting ends with it closed. Under kTLS transmit the TLS layer ends first, with a
+    /// close_notify after what was flushed.
     /// </summary>
     public override void CancelPendingFlush()
     {
@@ -107,10 +96,9 @@ public sealed class TcpConnectionPipeWriter : PipeWriter, IValueTaskSource<Flush
     }
 
     /// <summary>
-    /// Ends the writing on the socket: what was written and not flushed goes out, then the FIN, behind any flush still out;
-    /// the read side stays open. A faulted completion sends nothing more than the FIN, so it isn't dressed up as a whole
-    /// answer. Under kTLS transmit a close_notify goes ahead of the FIN, after a clean completion's bytes. Writing after it
-    /// throws <see cref="InvalidOperationException"/>, as a <see cref="Pipe"/>'s writer does.
+    /// Ends the writing: what was written and not flushed goes out, then the FIN, behind any flush still out; the read side
+    /// stays open. A faulted completion sends only the FIN, so it isn't dressed up as a whole answer. Under kTLS transmit a
+    /// close_notify goes before the FIN.
     /// </summary>
     public override void Complete(Exception? exception = null)
     {
@@ -120,7 +108,7 @@ public sealed class TcpConnectionPipeWriter : PipeWriter, IValueTaskSource<Flush
         }
 
         _unflushed = 0;
-        if (!IsValid())
+        if (!_conn.IsLive)
         {
             return;
         }

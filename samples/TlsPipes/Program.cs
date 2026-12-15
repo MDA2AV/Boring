@@ -46,63 +46,58 @@ for (int i = "boring-tls-pipes "u8.Length; i < bodyBytes; i++)
 }
 byte[] response = [.. Encoding.ASCII.GetBytes($"HTTP/1.1 200 OK\r\nContent-Length: {bodyBytes}\r\n\r\n"), .. body];
 
-var server = new Server(new ServerConfig
+var options = new ServerOptions { ReactorCount = reactors, Port = port, Address = IPAddress.Loopback };
+
+var server = new Server(options, async conn =>
 {
-    ReactorCount = reactors,
-    Tcp = new TcpOptions { Port = port, Address = IPAddress.Loopback },
-})
-{
-    TcpHandle = async conn =>
+    TlsSession? session = null;
+    TlsConnectionDualPipe? pipe = null;
+    try
     {
-        TlsSession? session = null;
-        TlsConnectionDualPipe? pipe = null;
-        try
+        session = await tls.AcceptAsync(conn);
+        pipe = new TlsConnectionDualPipe(conn, session, ownsSession: false);
+
+        while (true)
         {
-            session = await tls.AcceptAsync(conn);
-            pipe = new TlsConnectionDualPipe(conn, session, ownsSession: false);
-
-            while (true)
+            ReadResult read = await pipe.Input.ReadAsync();
+            int answered = 0;
+            SequencePosition consumed = read.Buffer.Start;
+            var reader = new SequenceReader<byte>(read.Buffer);
+            while (reader.TryReadTo(out ReadOnlySequence<byte> _, "\r\n\r\n"u8, advancePastDelimiter: true))
             {
-                ReadResult read = await pipe.Input.ReadAsync();
-                int answered = 0;
-                SequencePosition consumed = read.Buffer.Start;
-                var reader = new SequenceReader<byte>(read.Buffer);
-                while (reader.TryReadTo(out ReadOnlySequence<byte> _, "\r\n\r\n"u8, advancePastDelimiter: true))
-                {
-                    consumed = reader.Position;
-                    answered++;
-                }
+                consumed = reader.Position;
+                answered++;
+            }
 
-                pipe.Input.AdvanceTo(consumed, read.Buffer.End);
-                for (int n = 0; n < answered; n++)
-                {
-                    pipe.Output.Write(response);
-                }
-                if (answered > 0)
-                {
-                    await pipe.Output.FlushAsync();
-                }
-                if (read.IsCompleted || read.IsCanceled)
-                {
-                    return;
-                }
+            pipe.Input.AdvanceTo(consumed, read.Buffer.End);
+            for (int n = 0; n < answered; n++)
+            {
+                pipe.Output.Write(response);
+            }
+            if (answered > 0)
+            {
+                await pipe.Output.FlushAsync();
+            }
+            if (read.IsCompleted || read.IsCanceled)
+            {
+                return;
             }
         }
-        catch (Exception e)
+    }
+    catch (Exception e)
+    {
+        pipe?.Output.Complete(e);
+        Console.Error.WriteLine($"[boring tls-pipes] connection failed: {e.Message}");
+    }
+    finally
+    {
+        if (pipe is not null)
         {
-            pipe?.Output.Complete(e);
-            Console.Error.WriteLine($"[boring tls-pipes] connection failed: {e.Message}");
+            await pipe.DisposeAsync();
         }
-        finally
-        {
-            if (pipe is not null)
-            {
-                await pipe.DisposeAsync();
-            }
-            session?.Dispose();
-        }
-    },
-};
+        session?.Dispose();
+    }
+});
 
 server.Start();
 Console.WriteLine($"[boring tls-pipes] {reactors} reactor(s), {bodyBytes}-byte body, tx={(ktls >= 1 ? "kernel" : "boringssl")}, " +

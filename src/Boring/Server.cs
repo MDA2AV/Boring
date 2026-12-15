@@ -1,45 +1,46 @@
 using System.Net;
 using System.Net.Sockets;
-using Boring.Utils;
 
 namespace Boring;
 
 /// <summary>
-/// A TCP server on epoll. A few reactor threads wait for readiness and accept, and never run a handler: handlers run on the
-/// .NET thread pool, so one that blocks or computes holds only its own thread while the pool runs the others.
+/// A TCP server on epoll. A few reactor threads wait for readiness and accept; every connection's handler runs on the .NET
+/// thread pool, so one that blocks or computes holds only its own thread.
 /// </summary>
 public sealed unsafe class Server : IDisposable
 {
-    internal readonly ServerConfig Config;
+    internal readonly Func<TcpConnection, Task> Handler;
     internal readonly RecvBufferPool Buffers;
     private Reactor[] _reactors = [];
     private int _live;
     private int _state;   // 0 created, 1 running, 2 stopped
 
-    public Server(ServerConfig config)
+    /// <param name="options">How it listens, and what each connection gets.</param>
+    /// <param name="handler">Serves one connection, on the thread pool; the connection ends when its task does.</param>
+    public Server(ServerOptions options, Func<TcpConnection, Task> handler)
     {
-        ArgumentNullException.ThrowIfNull(config);
-        ArgumentNullException.ThrowIfNull(config.Tcp);
-        ArgumentOutOfRangeException.ThrowIfLessThan(config.ReactorCount, 1);
-        ArgumentOutOfRangeException.ThrowIfLessThan(config.RecvBufferSize, 1);
-        ArgumentOutOfRangeException.ThrowIfLessThan(config.MaxEventsPerWait, 1);
-        ArgumentOutOfRangeException.ThrowIfLessThan(config.Tcp.WriteSlabSize, 1);
-        ArgumentOutOfRangeException.ThrowIfNegative(config.Tcp.ReadTimeoutMs);
-        ArgumentOutOfRangeException.ThrowIfNegative(config.Tcp.SendTimeoutMs);
-        Config = config;
-        Buffers = new RecvBufferPool(config.RecvBufferSize);
+        ArgumentNullException.ThrowIfNull(options);
+        ArgumentNullException.ThrowIfNull(handler);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.ReactorCount, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.RecvBufferSize, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.WriteBufferSize, 1);
+        ArgumentOutOfRangeException.ThrowIfLessThan(options.MaxEventsPerWait, 1);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.ReadTimeoutMs);
+        ArgumentOutOfRangeException.ThrowIfNegative(options.SendTimeoutMs);
+        Options = options;
+        Handler = handler;
+        Buffers = new RecvBufferPool(options.RecvBufferSize);
     }
 
-    /// <summary>Serves one connection for its whole life, on the thread pool. The connection ends when its task does.</summary>
-    public Func<TcpConnection, Task>? TcpHandle { get; set; }
+    public ServerOptions Options { get; }
 
-    /// <summary>The address <see cref="TcpOptions.Port"/> is listened on, with the port the kernel picked for 0. Set by <see cref="Start"/>.</summary>
+    /// <summary>The address listened on, with the port the kernel picked for a <see cref="ServerOptions.Port"/> of 0. Set by <see cref="Start"/>.</summary>
     public IPEndPoint? EndPoint { get; private set; }
 
-    /// <summary>The ports listened on, <see cref="TcpOptions.Port"/> first, as bound. Set by <see cref="Start"/>.</summary>
+    /// <summary>The ports listened on, <see cref="ServerOptions.Port"/> first, as bound. Set by <see cref="Start"/>.</summary>
     public IReadOnlyList<ushort> Ports { get; private set; } = [];
 
-    /// <summary>Connections accepted and not ended yet.</summary>
+    /// <summary>Connections accepted and not released yet.</summary>
     public int ConnectionCount => Volatile.Read(ref _live);
 
     internal IReadOnlyList<Reactor> Reactors => _reactors;
@@ -47,20 +48,15 @@ public sealed unsafe class Server : IDisposable
     /// <summary>Opens one listener per reactor on each port, then starts the reactors.</summary>
     public void Start()
     {
-        if (TcpHandle is null)
-        {
-            throw new InvalidOperationException("Set TcpHandle before Start.");
-        }
         if (Interlocked.CompareExchange(ref _state, 1, 0) != 0)
         {
             throw new InvalidOperationException("A server starts once.");
         }
 
-        TcpOptions tcp = Config.Tcp;
-        IPAddress address = tcp.Address ?? (Config.DualStack ? IPAddress.IPv6Any : IPAddress.Any);
-        ushort[] wanted = [tcp.Port, .. tcp.ExtraPorts];
+        IPAddress address = Options.Address ?? (Options.DualStack ? IPAddress.IPv6Any : IPAddress.Any);
+        ushort[] wanted = [Options.Port, .. Options.ExtraPorts];
 
-        var listeners = new List<(int Fd, ushort Port)>[Config.ReactorCount];
+        var listeners = new List<(int Fd, ushort Port)>[Options.ReactorCount];
         var reactors = new List<Reactor>();
         var bound = new ushort[wanted.Length];
         try
@@ -72,7 +68,7 @@ public sealed unsafe class Server : IDisposable
 
             for (int p = 0; p < wanted.Length; p++)
             {
-                // The first listener of a port asked as 0 gets a free one; every other reactor's joins it.
+                // The first listener of a port asked as 0 gets a free one; the other reactors' join it.
                 for (int r = 0; r < listeners.Length; r++)
                 {
                     ushort port = r == 0 ? wanted[p] : bound[p];
@@ -91,7 +87,7 @@ public sealed unsafe class Server : IDisposable
         {
             foreach (Reactor reactor in reactors)
             {
-                reactor.CloseAll(stopping: true);
+                reactor.CloseAll();
             }
             for (int r = reactors.Count; r < listeners.Length; r++)
             {
@@ -131,7 +127,7 @@ public sealed unsafe class Server : IDisposable
         foreach (Reactor reactor in _reactors)
         {
             reactor.Join();
-            reactor.CloseAll(stopping: true);
+            reactor.CloseAll();
         }
 
         long deadline = Environment.TickCount64 + (long)drain.TotalMilliseconds;
@@ -155,7 +151,7 @@ public sealed unsafe class Server : IDisposable
 
     internal void ReportError(Exception error)
     {
-        if (Config.OnError is { } onError)
+        if (Options.OnError is { } onError)
         {
             try
             {
@@ -189,7 +185,7 @@ public sealed unsafe class Server : IDisposable
             }
             if (v6 && endPoint.Address.Equals(IPAddress.IPv6Any))
             {
-                Native.SetInt(fd, Native.IPPROTO_IPV6, Native.IPV6_V6ONLY, Config.DualStack ? 0 : 1);
+                Native.SetInt(fd, Native.IPPROTO_IPV6, Native.IPV6_V6ONLY, Options.DualStack ? 0 : 1);
             }
 
             byte* address = stackalloc byte[28];
@@ -198,7 +194,7 @@ public sealed unsafe class Server : IDisposable
             {
                 throw Native.Failure($"bind({endPoint})", Native.Errno);
             }
-            if (Native.listen(fd, Config.Tcp.ListenBacklog) < 0)
+            if (Native.listen(fd, Options.ListenBacklog) < 0)
             {
                 throw Native.Failure("listen", Native.Errno);
             }

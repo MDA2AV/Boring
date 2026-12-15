@@ -100,24 +100,18 @@ public sealed class HttpApp
         Pipeline = pipeline;
 
         _tls = Options.Tls is null ? null : TlsService.Start(Options.Tls);
-        var server = new Server(new ServerConfig
+        var server = new Server(new ServerOptions
         {
             ReactorCount = Options.ReactorCount,
             DualStack = Options.DualStack,
             OnError = ReportError,
-            Tcp = new TcpOptions
-            {
-                Port = Options.Port,
-                ExtraPorts = Options.TlsPort is { } tlsPort ? [tlsPort] : [],
-                Address = Options.Address,
-                ReadTimeoutMs = Options.ReadTimeoutMs,
-                SendTimeoutMs = Options.SendTimeoutMs,
-                WriteSlabSize = Options.WriteBufferSize,
-            },
-        })
-        {
-            TcpHandle = ServeAsync,
-        };
+            Port = Options.Port,
+            ExtraPorts = Options.TlsPort is { } tlsPort ? [tlsPort] : [],
+            Address = Options.Address,
+            ReadTimeoutMs = Options.ReadTimeoutMs,
+            SendTimeoutMs = Options.SendTimeoutMs,
+            WriteBufferSize = Options.WriteBufferSize,
+        }, ServeAsync);
 
         // Set first: the ports are bound before the reactors start, and a handler reads them to tell TLS apart.
         _server = server;

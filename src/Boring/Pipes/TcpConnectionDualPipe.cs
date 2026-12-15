@@ -21,7 +21,4 @@ public sealed class TcpConnectionDualPipe : IDuplexPipe
         _input = new TcpConnectionPipeReader(connection);
         Output = new TcpConnectionPipeWriter(connection);
     }
-
-    /// <summary>Whether the connection is still the one this pipe was made for: it hasn't been released.</summary>
-    public bool IsValid() => _input.IsValid();
 }

@@ -8,7 +8,6 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Boring.Tls;
-using Boring.Utils;
 using TlsSession = Boring.Tls.TlsSession;
 
 namespace Boring.Tests;
@@ -273,14 +272,14 @@ internal static class TlsTests
                 using TlsSession session = await tls.AcceptAsync(connection);
 
                 // The client's first message can arrive with its Finished, and then the handshake decrypted it.
-                session.Write(connection, session.DrainPlaintext());
+                session.Write(session.DrainPlaintext());
                 await connection.FlushAsync();
                 while (true)
                 {
                     RecvSnapshot snapshot = await connection.ReadAsync();
-                    while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+                    while (connection.TryGetItem(snapshot, out RecvItem item))
                     {
-                        EchoDecrypted(session, connection, item);
+                        session.Write(session.Decrypt(item.AsSpan()));
                         connection.ReturnBuffer(in item);
                     }
                     await connection.FlushAsync();
@@ -409,11 +408,6 @@ internal static class TlsTests
                 return;
             }
         }
-    }
-
-    private static unsafe void EchoDecrypted(TlsSession session, TcpConnection connection, in SpscRecvRing.Item item)
-    {
-        session.Write(connection, session.Decrypt(item.Ptr, item.Len));
     }
 
     private static void Fill(Span<byte> into, int offset)

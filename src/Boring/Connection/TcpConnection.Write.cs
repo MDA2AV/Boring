@@ -2,22 +2,19 @@ namespace Boring;
 
 /// <summary>
 /// The write side's staging: what is written lands in the connection's buffer, and <see cref="FlushAsync"/> sends it.
-/// Writing is refused while a flush is out, since that flush is reading the buffer.
+/// Writing is refused while a flush is out, since that flush is reading the buffer. The buffer is made on the first
+/// write and grows to hold what is written before a flush; once a flush has sent everything, one grown past
+/// <see cref="ServerOptions.WriteBufferSize"/> is let go, so a large answer isn't held for the connection's life.
 /// </summary>
-/// <remarks>
-/// The buffer is made on the first write, <see cref="TcpOptions.WriteSlabSize"/> bytes, and grows to hold whatever is
-/// written before a flush. Once a flush has sent everything, a buffer grown past that size is let go: a keep-alive
-/// connection that once sent a large answer doesn't hold its size for the rest of its life.
-/// </remarks>
 public sealed unsafe partial class TcpConnection
 {
     private byte[] _write = [];
     private int _written;   // staged: _write[0.._written)
     private int _sent;      // of which this much is with the kernel, during a flush
-    private readonly int _writeSlabSize;
+    private readonly int _writeBufferSize;
 
-    /// <summary>The write buffer's size now: 0 before the first write, and after a large answer has gone out.</summary>
-    internal int WriteBufferSize => _write.Length;
+    /// <summary>The write buffer's size now: 0 before the first write and after a large answer has gone out.</summary>
+    internal int WriteBufferLength => _write.Length;
 
     /// <summary>Room to write at least <paramref name="sizeHint"/> bytes; <see cref="Advance"/> stages them.</summary>
     public Memory<byte> GetMemory(int sizeHint = 0)
@@ -71,7 +68,7 @@ public sealed unsafe partial class TcpConnection
             return;
         }
 
-        int size = Math.Max(_write.Length, _writeSlabSize);
+        int size = Math.Max(_write.Length, _writeBufferSize);
         while (size - _written < needed)
         {
             size = checked(size * 2);
@@ -82,11 +79,10 @@ public sealed unsafe partial class TcpConnection
         _write = larger;
     }
 
-    // Everything staged has gone out, so nothing in the buffer is needed: one grown past the slab goes, and the next
-    // write starts over at WriteSlabSize.
+    // Everything staged has gone out: a buffer grown past WriteBufferSize goes, and the next write starts over.
     private void ShrinkWriteBuffer()
     {
-        if (_write.Length > _writeSlabSize)
+        if (_write.Length > _writeBufferSize)
         {
             _write = [];
         }

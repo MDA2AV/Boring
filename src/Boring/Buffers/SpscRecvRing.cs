@@ -1,25 +1,12 @@
-namespace Boring.Utils;
+namespace Boring;
 
 /// <summary>
-/// What a connection received and its handler hasn't taken yet: one <see cref="Item"/> per recv, each in a pooled
-/// buffer the handler gives back with <see cref="TcpConnection.ReturnBuffer"/>. One side receives, the reader or the pool
-/// thread finishing a read it parked, and one side takes, the handler; the connection's read state keeps them in turn.
+/// What a connection received and its handler hasn't taken yet, one item per recv. One side receives (the reader, or the
+/// pool thread finishing a read it parked) and one takes (the handler); the connection's read state keeps them in turn.
 /// </summary>
-public sealed unsafe class SpscRecvRing
+internal sealed class SpscRecvRing
 {
-    public struct Item
-    {
-        public byte* Ptr;
-        public int Bid;
-        public int Len;
-        public bool HasBuffer;
-
-        public ReadOnlySpan<byte> AsSpan() => new(Ptr, Len);
-
-        public UnmanagedMemoryManager AsMemoryManager() => new(Ptr, Len, Bid);
-    }
-
-    private readonly Item[] _items;
+    private readonly RecvItem[] _items;
     private readonly int _mask;
     private long _head;
     private long _tail;
@@ -31,7 +18,7 @@ public sealed unsafe class SpscRecvRing
             throw new ArgumentException("capacity must be a power of two", nameof(capacityPow2));
         }
 
-        _items = new Item[capacityPow2];
+        _items = new RecvItem[capacityPow2];
         _mask = capacityPow2 - 1;
     }
 
@@ -41,7 +28,7 @@ public sealed unsafe class SpscRecvRing
 
     internal bool IsFull => Volatile.Read(ref _tail) - Volatile.Read(ref _head) >= _items.Length;
 
-    internal bool TryEnqueue(in Item item)
+    internal bool TryEnqueue(in RecvItem item)
     {
         long tail = _tail;
         if (tail - Volatile.Read(ref _head) >= _items.Length)
@@ -54,7 +41,7 @@ public sealed unsafe class SpscRecvRing
         return true;
     }
 
-    internal bool TryDequeue(long upTo, out Item item)
+    internal bool TryDequeue(long upTo, out RecvItem item)
     {
         long head = _head;
         if (head >= upTo || head >= Volatile.Read(ref _tail))

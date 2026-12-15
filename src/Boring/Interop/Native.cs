@@ -5,9 +5,12 @@ using System.Runtime.InteropServices;
 
 namespace Boring;
 
+/// <summary>The libc calls, constants and structures the engine uses, as Linux defines them on x64 and arm64.</summary>
 internal static unsafe class Native
 {
-    public const int EINTR = 4, EIO = 5, EAGAIN = 11, ENOMEM = 12, ENFILE = 23, EMFILE = 24, EPIPE = 32, ECONNABORTED = 103, ENOBUFS = 105;
+    public const int EPERM = 1, ENOENT = 2, EINTR = 4, EIO = 5, EAGAIN = 11, ENOMEM = 12, ENFILE = 23, EMFILE = 24, EPIPE = 32;
+    public const int ENONET = 64, EPROTO = 71, ENOPROTOOPT = 92, EOPNOTSUPP = 95, ENETDOWN = 100, ENETUNREACH = 101;
+    public const int ECONNABORTED = 103, ENOBUFS = 105, ENOTCONN = 107, EHOSTDOWN = 112, EHOSTUNREACH = 113;
 
     public const int EPOLL_CLOEXEC = 0x80000, EPOLL_CTL_ADD = 1;
     public const uint EPOLLIN = 0x001, EPOLLOUT = 0x004, EPOLLERR = 0x008, EPOLLHUP = 0x010, EPOLLRDHUP = 0x2000, EPOLLET = 1u << 31;
