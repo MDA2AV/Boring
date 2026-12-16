@@ -33,8 +33,8 @@ public sealed class ServerOptions
     public int RecvBufferSize { get; init; } = 16 * 1024;
 
     /// <summary>
-    /// A connection's write buffer, made on its first write. It grows to hold what is written before a flush, and once a
-    /// flush has sent everything, a buffer grown past this size is let go.
+    /// The size of the segments a connection's writes fill, rented from a pool as writes need them. A flush sends them in
+    /// one sendmsg and gives them back, so a connection between flushes holds none.
     /// </summary>
     public int WriteBufferSize { get; init; } = 16 * 1024;
 

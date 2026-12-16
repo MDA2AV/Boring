@@ -82,12 +82,13 @@ internal static class Servers
     private static readonly List<Action> s_afterStop = [];
 
     public static Server Start(Func<TcpConnection, Task> handler, int reactors = 1, int recvBuffer = 16 * 1024,
-        int readTimeoutMs = 60_000, int sendTimeoutMs = 60_000, ushort[]? extraPorts = null)
+        int readTimeoutMs = 60_000, int sendTimeoutMs = 60_000, ushort[]? extraPorts = null, int writeBuffer = 16 * 1024)
     {
         var server = new Server(new ServerOptions
         {
             ReactorCount = reactors,
             RecvBufferSize = recvBuffer,
+            WriteBufferSize = writeBuffer,
             OnError = s_errors.Enqueue,
             Port = 0,
             ExtraPorts = extraPorts ?? [],

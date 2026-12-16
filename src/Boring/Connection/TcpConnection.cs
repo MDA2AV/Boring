@@ -52,7 +52,7 @@ public sealed unsafe partial class TcpConnection
         ListenerPort = listenerPort;
         Slot = slot;
         Generation = generation;
-        _writeBufferSize = server.Options.WriteBufferSize;
+        _writePool = server.WriteBuffers;
         _readOp = new ReadOperation(this);
         _flushOp = new FlushOperation(this);
         _endListener = new EndListener(this);
@@ -91,7 +91,7 @@ public sealed unsafe partial class TcpConnection
         EndReads();
         if (Interlocked.Exchange(ref _wr, Closed) == Parked)
         {
-            _written = _sent = 0;   // taken from the parked flush, so the buffer is ours
+            ReleaseSegments();      // taken from the parked flush, so the segments are ours
             Interlocked.Exchange(ref _flushListener, null)?.OnFlushDone();
             TryFinishEnd();         // an end that waited behind that flush, a completed pipe writer's: its FIN goes now
         }
@@ -266,11 +266,13 @@ public sealed unsafe partial class TcpConnection
         }
     }
 
-    // Nothing refers to the descriptor any more: give back the buffers still held, dispose a session nobody did, close it.
+    // Nothing refers to the descriptor any more: give back the buffers still held, written ones staged and never sent
+    // included, dispose a session nobody did, close it.
     private void Destroy()
     {
         try
         {
+            ReleaseSegments();
             BufferHolder?.ReleaseHeldBuffers();
             while (_recv.TryDequeue(long.MaxValue, out RecvItem item))
             {
