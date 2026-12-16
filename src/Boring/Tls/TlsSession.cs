@@ -419,8 +419,9 @@ public sealed unsafe class TlsSession : IDisposable
                 return staged;
             }
 
-            int chunk = Math.Min(pending, 16 * 1024);
-            Span<byte> destination = _conn.GetSpan(chunk);
+            // What the current segment has left, so records run on from one segment into the next with no gap.
+            Span<byte> destination = _conn.GetSpan();
+            int chunk = Math.Min(pending, destination.Length);
 
             int n;
             fixed (byte* d = destination)

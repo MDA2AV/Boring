@@ -91,7 +91,7 @@ public sealed unsafe partial class TcpConnection
     {
         if (!FlushOut(Volatile.Read(ref _wr)))
         {
-            _written = _sent = 0;
+            ReleaseSegments();
         }
     }
 
@@ -130,7 +130,7 @@ public sealed unsafe partial class TcpConnection
                     return false;
 
                 case Closed:
-                    _written = _sent = 0;
+                    ReleaseSegments();
                     return true;
 
                 default:
@@ -143,12 +143,7 @@ public sealed unsafe partial class TcpConnection
     {
         while (_sent < _written)
         {
-            nint n;
-            fixed (byte* p = &_write[_sent])
-            {
-                n = send(ClientFd, p, (nuint)(_written - _sent), MSG_NOSIGNAL);
-            }
-
+            nint n = SendSegments();
             if (n > 0)
             {
                 _sent += (int)n;
@@ -165,13 +160,39 @@ public sealed unsafe partial class TcpConnection
                 return SendBlocked;
             }
 
-            _written = _sent = 0;   // the peer is gone
+            ReleaseSegments();   // the peer is gone
             return SendFailed;
         }
 
-        _written = _sent = 0;
-        ShrinkWriteBuffer();
+        ReleaseSegments();
         return SendDone;
+    }
+
+    // One sendmsg of what is staged and not sent yet: an iovec per segment, from the one _sent ends in, as many as the
+    // kernel takes in one call.
+    private nint SendSegments()
+    {
+        int first = 0, skip = _sent;
+        while (skip >= _segments[first].Length)
+        {
+            skip -= _segments[first].Length;
+            first++;
+        }
+
+        int count = Math.Min(_segmentCount - first, IOV_MAX);
+        iovec* iov = stackalloc iovec[count];
+        for (int i = 0; i < count; i++)
+        {
+            ref WriteSegment segment = ref _segments[first + i];
+            int offset = i == 0 ? skip : 0;
+            iov[i].iov_base = segment.Ptr + offset;
+            iov[i].iov_len = (nuint)(segment.Length - offset);
+        }
+
+        msghdr message = default;
+        message.msg_iov = iov;
+        message.msg_iovlen = (nuint)count;
+        return sendmsg(ClientFd, &message, MSG_NOSIGNAL);
     }
 
     // Reactor thread: an edge for the write side. Never runs the flusher: a parked one is finished on the pool.
@@ -237,7 +258,7 @@ public sealed unsafe partial class TcpConnection
     {
         if (Interlocked.CompareExchange(ref _wr, Sending, Delivering) != Delivering)
         {
-            _written = _sent = 0;   // ended meanwhile
+            ReleaseSegments();   // ended meanwhile
             return false;
         }
 
@@ -255,7 +276,7 @@ public sealed unsafe partial class TcpConnection
                 int state = Volatile.Read(ref _wr);
                 if (state is not (Sending or SendingReady))
                 {
-                    _written = _sent = 0;   // ended meanwhile
+                    ReleaseSegments();   // ended meanwhile
                     return false;
                 }
 
@@ -329,14 +350,12 @@ public sealed unsafe partial class TcpConnection
             return;
         }
 
-        // No flush is out and nothing writes once the end is asked for, so the buffer is the end's.
-        _written = _sent = 0;
+        // No flush is out and nothing writes once the end is asked for, so the segments are the end's.
+        ReleaseSegments();
         if (_endRecords is { } last)
         {
             _endRecords = null;
-            MakeWriteSpace(last.Length);
-            last.CopyTo(_write.AsSpan());
-            _written = last.Length;
+            Write(last);
         }
 
         if (SendOrPark(_endListener))

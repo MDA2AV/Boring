@@ -37,7 +37,7 @@ public sealed class HttpOptions
     /// <summary>Glyph11's limits on the request line and headers. A header block larger than <see cref="ParserLimits.MaxTotalHeaderBytes"/> is answered 431.</summary>
     public ParserLimits Limits { get; init; } = ParserLimits.Default with { MaxTotalHeaderBytes = 64 * 1024 };
 
-    /// <summary>The write buffer each connection starts with. It grows to fit a larger answer, and an idle connection keeps it.</summary>
+    /// <summary>The size of the segments a connection's answers are written into; an idle connection holds none.</summary>
     public int WriteBufferSize { get; init; } = 4 * 1024;
 
     /// <summary>Gets what a handler throws, and the server's own faults. Unset: standard error.</summary>

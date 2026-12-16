@@ -12,6 +12,7 @@ public sealed unsafe class Server : IDisposable
 {
     internal readonly Func<TcpConnection, Task> Handler;
     internal readonly NativeBufferPool Buffers;
+    internal readonly NativeBufferPool WriteBuffers;
     private Reactor[] _reactors = [];
     private int _live;
     private int _state;   // 0 created, 1 running, 2 stopped
@@ -31,6 +32,7 @@ public sealed unsafe class Server : IDisposable
         Options = options;
         Handler = handler;
         Buffers = new NativeBufferPool(new NativeBufferPoolOptions { BufferSize = options.RecvBufferSize });
+        WriteBuffers = new NativeBufferPool(new NativeBufferPoolOptions { BufferSize = options.WriteBufferSize });
     }
 
     public ServerOptions Options { get; }
@@ -137,10 +139,11 @@ public sealed unsafe class Server : IDisposable
             Thread.Sleep(1);
         }
 
-        // A handler still running past the drain may still hold received buffers: those stay allocated.
+        // A handler still running past the drain may still hold received or written buffers: those stay allocated.
         if (Volatile.Read(ref _live) == 0)
         {
             Buffers.Dispose();
+            WriteBuffers.Dispose();
         }
     }
 

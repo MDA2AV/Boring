@@ -20,6 +20,7 @@ internal static unsafe class Native
     public const int SOL_SOCKET = 1, SO_REUSEADDR = 2, SO_REUSEPORT = 15;
     public const int IPPROTO_TCP = 6, TCP_NODELAY = 1, IPPROTO_IPV6 = 41, IPV6_V6ONLY = 26;
     public const int MSG_DONTWAIT = 0x40, MSG_NOSIGNAL = 0x4000;
+    public const int IOV_MAX = 1024;   // the most iovecs one sendmsg takes (the kernel's UIO_MAXIOV)
     public const int SHUT_WR = 1, SHUT_RDWR = 2;
     public const int EFD_NONBLOCK = 0x800, EFD_CLOEXEC = 0x80000;
 
@@ -37,7 +38,7 @@ internal static unsafe class Native
     [DllImport("libc", SetLastError = true)] public static extern nint send(int fd, byte* buffer, nuint length, int flags);
     [DllImport("libc", SetLastError = true)] public static extern nint recvmsg(int fd, msghdr* message, int flags);
     [DllImport("libc", SetLastError = true)] public static extern nint sendmsg(int fd, msghdr* message, int flags);
-    [DllImport("libc", SetLastError = true)] public static extern nint pread(int fd, byte* buffer, nuint length, long offset);
+    [DllImport("libc", SetLastError = true)] public static extern nint preadv(int fd, iovec* iov, int count, long offset);
     [DllImport("libc", SetLastError = true)] public static extern int shutdown(int fd, int how);
     [DllImport("libc", SetLastError = true)] public static extern int close(int fd);
     [DllImport("libc", SetLastError = true)] public static extern int eventfd(uint initial, int flags);
