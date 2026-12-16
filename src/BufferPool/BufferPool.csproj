@@ -1,0 +1,21 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>net10.0;net11.0</TargetFrameworks>
+    <RootNamespace>BufferPool</RootNamespace>
+
+    <PackageId>BufferPool</PackageId>
+    <Version>0.1.0</Version>
+    <Authors>MDA2AV</Authors>
+    <Description>A pool of fixed-size buffers in native memory, allocated a slab at a time and handed out by id, with a free list per CPU core. The memory never moves, so it needs no pinning.</Description>
+    <PackageLicenseExpression>MIT</PackageLicenseExpression>
+    <PackageProjectUrl>https://github.com/MDA2AV/Boring</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/MDA2AV/Boring</RepositoryUrl>
+    <PackageTags>buffer;pool;native;memory;slab</PackageTags>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <InternalsVisibleTo Include="BufferPool.Tests" />
+  </ItemGroup>
+
+</Project>

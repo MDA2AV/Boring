@@ -1,7 +1,6 @@
 using System.Diagnostics;
 using System.Net.Sockets;
 using System.Text;
-using Boring.Utils;
 
 namespace Boring.Tests;
 
@@ -178,7 +177,7 @@ internal static class ConcurrencyTests
                     RecvSnapshot snapshot = await connection.ReadAsync();
                     await Task.Delay(1);
                     await Task.Run(static () => { });
-                    while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+                    while (connection.TryGetItem(snapshot, out RecvItem item))
                     {
                         connection.Write(item.AsSpan());
                         connection.ReturnBuffer(in item);
@@ -207,7 +206,7 @@ internal static class ConcurrencyTests
         while (true)
         {
             RecvSnapshot snapshot = await connection.ReadAsync();
-            while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+            while (connection.TryGetItem(snapshot, out RecvItem item))
             {
                 if (item.AsSpan().StartsWith(trigger))
                 {

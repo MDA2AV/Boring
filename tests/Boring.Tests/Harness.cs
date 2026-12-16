@@ -7,7 +7,6 @@ using System.Net.Security;
 using System.Net.Sockets;
 using System.Security.Cryptography;
 using System.Security.Cryptography.X509Certificates;
-using Boring.Utils;
 
 namespace Boring.Tests;
 
@@ -85,23 +84,17 @@ internal static class Servers
     public static Server Start(Func<TcpConnection, Task> handler, int reactors = 1, int recvBuffer = 16 * 1024,
         int readTimeoutMs = 60_000, int sendTimeoutMs = 60_000, ushort[]? extraPorts = null)
     {
-        var server = new Server(new ServerConfig
+        var server = new Server(new ServerOptions
         {
             ReactorCount = reactors,
             RecvBufferSize = recvBuffer,
             OnError = s_errors.Enqueue,
-            Tcp = new TcpOptions
-            {
-                Port = 0,
-                ExtraPorts = extraPorts ?? [],
-                Address = IPAddress.Loopback,
-                ReadTimeoutMs = readTimeoutMs,
-                SendTimeoutMs = sendTimeoutMs,
-            },
-        })
-        {
-            TcpHandle = handler,
-        };
+            Port = 0,
+            ExtraPorts = extraPorts ?? [],
+            Address = IPAddress.Loopback,
+            ReadTimeoutMs = readTimeoutMs,
+            SendTimeoutMs = sendTimeoutMs,
+        }, handler);
         server.Start();
         lock (s_running)
         {
@@ -172,6 +165,20 @@ internal static class Client
             SendTimeout = timeoutMs,
         };
         socket.Connect(new IPEndPoint(IPAddress.Loopback, port));
+        return socket;
+    }
+
+    /// <summary>A client with a small receive window: until it reads, the server's sends fill the socket and wait.</summary>
+    public static Socket ConnectSmallWindow(Server server, int timeoutMs = 10_000)
+    {
+        var socket = new Socket(AddressFamily.InterNetwork, SocketType.Stream, ProtocolType.Tcp)
+        {
+            NoDelay = true,
+            ReceiveBufferSize = 16 * 1024,   // before the connect, which settles the window
+            ReceiveTimeout = timeoutMs,
+            SendTimeout = timeoutMs,
+        };
+        socket.Connect(server.EndPoint!);
         return socket;
     }
 
@@ -403,7 +410,7 @@ internal static class Handlers
         while (true)
         {
             RecvSnapshot snapshot = await connection.ReadAsync();
-            while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+            while (connection.TryGetItem(snapshot, out RecvItem item))
             {
                 connection.Write(item.AsSpan());
                 connection.ReturnBuffer(in item);

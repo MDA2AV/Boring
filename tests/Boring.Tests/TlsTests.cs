@@ -8,7 +8,6 @@ using System.Net.Sockets;
 using System.Security.Cryptography.X509Certificates;
 using System.Text;
 using Boring.Tls;
-using Boring.Utils;
 using TlsSession = Boring.Tls.TlsSession;
 
 namespace Boring.Tests;
@@ -133,6 +132,30 @@ internal static class TlsTests
             Check.True(!closeNotify, "a faulted completion sent a close_notify");
         });
 
+        runner.Test("tls: a client that half-closes after its request still gets all of the answer, then the close_notify", () =>
+        {
+            const int Answer = 8 << 20;
+            Server server = StartTls(tls => async connection =>
+            {
+                TlsSession session = await tls.AcceptAsync(connection);
+                await using var pipe = new TlsConnectionDualPipe(connection, session);
+                ReadResult request = await pipe.Input.ReadAsync();
+                pipe.Input.AdvanceTo(request.Buffer.End);
+                pipe.Output.GetSpan(Answer)[..Answer].Fill((byte)'t');
+                pipe.Output.Advance(Answer);
+            });   // the pipe's disposal ends the writing: most of the answer and the close_notify go after the return
+
+            using var client = new StrictTlsClient(Client.ConnectSmallWindow(server));
+            client.Write("request"u8);
+            Thread.Sleep(100);
+            client.ShutdownSend();
+            Thread.Sleep(300);
+            (byte[] data, bool closeNotify) = client.ReadToEnd();
+            Check.Equal(Answer, data.Length, "bytes of the answer");
+            Check.True(data.AsSpan().IndexOfAnyExcept((byte)'t') < 0, "the answer arrived damaged");
+            Check.True(closeNotify, "the stream ended without a close_notify");
+        });
+
         runner.Test("ktls: completing the writer sends the kernel's close_notify after what was written", () =>
         {
             RequireKtls();
@@ -249,14 +272,14 @@ internal static class TlsTests
                 using TlsSession session = await tls.AcceptAsync(connection);
 
                 // The client's first message can arrive with its Finished, and then the handshake decrypted it.
-                session.Write(connection, session.DrainPlaintext());
+                session.Write(session.DrainPlaintext());
                 await connection.FlushAsync();
                 while (true)
                 {
                     RecvSnapshot snapshot = await connection.ReadAsync();
-                    while (connection.TryGetItem(snapshot, out SpscRecvRing.Item item))
+                    while (connection.TryGetItem(snapshot, out RecvItem item))
                     {
-                        EchoDecrypted(session, connection, item);
+                        session.Write(session.Decrypt(item.AsSpan()));
                         connection.ReturnBuffer(in item);
                     }
                     await connection.FlushAsync();
@@ -385,11 +408,6 @@ internal static class TlsTests
                 return;
             }
         }
-    }
-
-    private static unsafe void EchoDecrypted(TlsSession session, TcpConnection connection, in SpscRecvRing.Item item)
-    {
-        session.Write(connection, session.Decrypt(item.Ptr, item.Len));
     }
 
     private static void Fill(Span<byte> into, int offset)

@@ -29,6 +29,10 @@
   </ItemGroup>
 
   <ItemGroup>
+    <ProjectReference Include="../BufferPool/BufferPool.csproj" />
+  </ItemGroup>
+
+  <ItemGroup>
     <InternalsVisibleTo Include="Boring.Tests" />
     <None Include="$(BoringSslRuntimes)/linux-x64/native/libioxide_boringssl.so" Pack="true" PackagePath="runtimes/linux-x64/native/" Visible="false" />
     <None Include="$(BoringSslRuntimes)/linux-arm64/native/libioxide_boringssl.so" Pack="true" PackagePath="runtimes/linux-arm64/native/" Visible="false"

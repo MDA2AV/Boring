@@ -2,7 +2,6 @@ using System.Diagnostics;
 using System.Net;
 using System.Runtime.InteropServices;
 using Boring;
-using Boring.Utils;
 
 // ─────────────────────────────────────────────────────────────────────────────────────────────
 //  raw - ioxide's Playground/Tcp/Raw on Boring: the same handler, the same response, so the
@@ -24,43 +23,38 @@ long spinTicks = Env("BORING_SPIN_US", 0) * Stopwatch.Frequency / 1_000_000;
 
 byte[] response = "HTTP/1.1 200 OK\r\nContent-Type: text/plain\r\nContent-Length: 2\r\n\r\nok"u8.ToArray();
 
-var server = new Server(new ServerConfig
+var options = new ServerOptions { ReactorCount = reactors, Port = port, Address = IPAddress.Loopback };
+
+// The handler. It runs on the thread pool, and every read or flush that has to wait continues there.
+var server = new Server(options, async conn =>
 {
-    ReactorCount = reactors,
-    Tcp = new TcpOptions { Port = port, Address = IPAddress.Loopback },
-})
-{
-    // The handler. It runs on the thread pool, and every read or flush that has to wait continues there.
-    TcpHandle = async conn =>
+    while (true)
     {
-        while (true)
+        RecvSnapshot snapshot = await conn.ReadAsync();
+
+        // Boring hands you raw bytes and stays out of HTTP. This doesn't parse the request: it gives every received
+        // buffer back, after a look for the spin path.
+        bool spin = false;
+        while (conn.TryGetItem(snapshot, out RecvItem item))
         {
-            RecvSnapshot snapshot = await conn.ReadAsync();
-
-            // Boring hands you raw bytes and stays out of HTTP. This doesn't parse the request: it gives every received
-            // buffer back, after a look for the spin path.
-            bool spin = false;
-            while (conn.TryGetItem(snapshot, out SpscRecvRing.Item item))
-            {
-                spin |= spinTicks > 0 && item.AsSpan().StartsWith("GET /spin"u8);
-                conn.ReturnBuffer(in item);
-            }
-
-            if (spin)
-            {
-                Spin(spinTicks);
-            }
-
-            conn.Write(response);
-            await conn.FlushAsync();
-
-            if (snapshot.IsClosed)
-            {
-                return;   // peer went away
-            }
+            spin |= spinTicks > 0 && item.AsSpan().StartsWith("GET /spin"u8);
+            conn.ReturnBuffer(in item);
         }
-    },
-};
+
+        if (spin)
+        {
+            Spin(spinTicks);
+        }
+
+        conn.Write(response);
+        await conn.FlushAsync();
+
+        if (snapshot.IsClosed)
+        {
+            return;   // peer went away
+        }
+    }
+});
 
 server.Start();
 Console.WriteLine($"[boring raw] {reactors} reactor(s), handlers on the thread pool. Listening on {server.EndPoint}");

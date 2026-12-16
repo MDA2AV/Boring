@@ -1,6 +1,8 @@
 <Solution>
+  <Project Path="src/BufferPool/BufferPool.csproj" />
   <Project Path="src/Boring/Boring.csproj" />
   <Project Path="src/Boring.Http/Boring.Http.csproj" />
+  <Project Path="tests/BufferPool.Tests/BufferPool.Tests.csproj" />
   <Project Path="tests/Boring.Tests/Boring.Tests.csproj" />
   <Project Path="tests/Boring.Http.Tests/Boring.Http.Tests.csproj" />
   <Project Path="samples/Raw/Boring.Samples.Raw.csproj" />

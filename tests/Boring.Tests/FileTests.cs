@@ -27,7 +27,7 @@ internal static class FileTests
                     {
                         int read = await connection.ReadFileAsync(fd, 64 * 1024, offset);
                         Check.True(read > 0, $"ReadFileAsync returned {read} at {offset}");
-                        connection.AdvanceWrite(read);
+                        connection.Advance(read);
                         offset += read;
                     }
                     await connection.FlushAsync();

@@ -3,19 +3,8 @@ using System.IO.Pipelines;
 namespace Boring.Tls;
 
 /// <summary>
-/// A duplex pipe over a TLS connection, for the frameworks that serve from <see cref="IDuplexPipe"/>.
-///
-/// This composes rather than implements. Each direction has exactly two possible halves, and which one applies is not a
-/// choice the caller makes - it is what the handshake actually achieved:
-///
-/// <code>
-///                  kTLS (opt-in)                   BoringSSL (default)
-///   read     TcpConnectionPipeReader         TlsDecryptingPipeReader
-///   write    TcpConnectionPipeWriter         TlsEncryptingPipeWriter
-/// </code>
-///
-/// The kTLS column is the plaintext connection's own reader and writer, given the session for the end alone: with the
-/// kernel doing the crypto there is nothing else for a TLS-specific half to do. Either way, completing the writer ends the
+/// A duplex pipe over a TLS connection. Each direction is whichever half the handshake achieved: the kernel's plaintext
+/// connection pipes under kTLS, BoringSSL's decrypting and encrypting pipes otherwise. Completing the writer ends the
 /// writing with a close_notify, and a cancel ends the TLS layer before the connection.
 /// </summary>
 /// <remarks>Usable from any thread: the session's lock keeps a decrypt and an encrypt from overlapping.</remarks>
@@ -28,10 +17,9 @@ public sealed class TlsConnectionDualPipe : IDuplexPipe, IAsyncDisposable
     private readonly TlsDecryptingPipeReader? _decrypting;   // only when BoringSSL decrypts
     private readonly PipeWriter _writer;
 
-    /// <summary>Wrap a connection whose TLS handshake has already completed (see <see cref="TlsService.AcceptAsync"/>).</summary>
-    /// <param name="connection">The accepted connection, post-handshake.</param>
+    /// <param name="connection">The accepted connection, after <see cref="TlsService.AcceptAsync"/>.</param>
     /// <param name="session">The session that handshake produced.</param>
-    /// <param name="ownsSession">When true (the default) disposing this also disposes <paramref name="session"/>.</param>
+    /// <param name="ownsSession">Whether disposing this disposes <paramref name="session"/> too.</param>
     public TlsConnectionDualPipe(TcpConnection connection, TlsSession session, bool ownsSession = true)
     {
         ArgumentNullException.ThrowIfNull(connection);
@@ -43,8 +31,7 @@ public sealed class TlsConnectionDualPipe : IDuplexPipe, IAsyncDisposable
 
         if (session.KernelRx)
         {
-            // The kernel decrypted, so plaintext is in the receive buffers and the ordinary zero-copy reader serves it. The
-            // one thing it cannot know about is plaintext the HANDSHAKE decrypted - that lives in the session.
+            // Plaintext is in the receive buffers, except what the handshake decrypted, which the session holds.
             Input = new TlsProloguePipeReader(new TcpConnectionPipeReader(connection), session.DrainPlaintext(), session);
         }
         else
@@ -58,25 +45,19 @@ public sealed class TlsConnectionDualPipe : IDuplexPipe, IAsyncDisposable
             : new TlsEncryptingPipeWriter(connection, session);
     }
 
-    /// <summary>Decrypted request bytes.</summary>
+    /// <summary>What the client sent, decrypted.</summary>
     public PipeReader Input { get; }
 
-    /// <summary>
-    /// Response bytes. Plaintext under kTLS TX; encrypted here otherwise. Completing it ends the writing as TLS asks
-    /// (RFC 8446 6.1): what was written goes out, then a close_notify, then the FIN, and the read side stays open.
-    /// </summary>
+    /// <summary>The answer. Completing it sends what was written, then a close_notify and the FIN; the read side stays open.</summary>
     public PipeWriter Output => _writer;
 
     /// <summary>The connection this is a pipe over.</summary>
     public TcpConnection Connection => _conn;
 
-    /// <summary>Whether the connection is still the one this pipe was made for: it hasn't been released.</summary>
-    public bool IsValid() => _tls.IsCurrentLife;
-
     public ValueTask DisposeAsync()
     {
-        // Write side first: Complete() ends the writing, sending any advanced-but-unflushed plaintext, then the close_notify
-        // and the FIN. The read side's disposal then releases a read left parked on a quiet peer.
+        // The write side first: what was written and not flushed, the close_notify, the FIN. Then a read left parked on a
+        // quiet peer is released.
         try
         {
             _writer.Complete();
@@ -89,9 +70,9 @@ public sealed class TlsConnectionDualPipe : IDuplexPipe, IAsyncDisposable
             }
             else
             {
-                if (_conn.ReadParked && IsValid())
+                if (_conn.ReadParked && _conn.IsLive)
                 {
-                    _conn.EndReads();   // nothing else ends a read parked on a quiet peer
+                    _conn.EndReads();
                 }
                 Input.Complete();
             }

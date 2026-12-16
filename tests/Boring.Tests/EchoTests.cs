@@ -1,6 +1,5 @@
 using System.Net.Sockets;
 using System.Text;
-using Boring.Utils;
 
 namespace Boring.Tests;
 
@@ -71,34 +70,6 @@ internal static class EchoTests
             Check.Equal("1048576\n", Encoding.ASCII.GetString(Client.ReadExactly(socket, 8)), "the answer to the long line");
         });
 
-        runner.Test("echo: GetSnapshotMemories hands out what arrived, and ReturnBuffers gives it back", () =>
-        {
-            Server server = Servers.Start(async connection =>
-            {
-                while (true)
-                {
-                    RecvSnapshot snapshot = await connection.ReadAsync();
-                    UnmanagedMemoryManager[] memories = connection.GetSnapshotMemories(snapshot);
-                    foreach (UnmanagedMemoryManager memory in memories)
-                    {
-                        connection.Write(memory.Memory.Span);
-                    }
-                    connection.ReturnBuffers(memories);
-                    await connection.FlushAsync();
-                    if (snapshot.IsClosed)
-                    {
-                        return;
-                    }
-                }
-            });
-
-            using Socket socket = Client.Connect(server);
-            for (int i = 0; i < 100; i++)
-            {
-                socket.Send("memories"u8);
-                Check.Equal("memories", Encoding.ASCII.GetString(Client.ReadExactly(socket, 8)), $"round trip {i}");
-            }
-        });
     }
 
     // Each client sends 1 MiB in pieces of any size while it reads the answer, so both sides fill and wait in turn.

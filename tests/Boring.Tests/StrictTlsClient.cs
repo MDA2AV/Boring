@@ -39,8 +39,14 @@ internal sealed unsafe class StrictTlsClient : IDisposable
     private readonly byte[] _buffer = new byte[16 * 1024];
 
     public StrictTlsClient(Server server)
+        : this(Client.Connect(server))
     {
-        _socket = Client.Connect(server);
+    }
+
+    /// <summary>Over a socket already connected to the server, which the client then owns.</summary>
+    public StrictTlsClient(Socket socket)
+    {
+        _socket = socket;
         _ctx = SSL_CTX_new(TLS_client_method());
         SSL_CTX_set_verify(_ctx, 0, 0);   // the test's own certificate: nothing to verify it against
         _ssl = SSL_new(_ctx);
@@ -64,6 +70,9 @@ internal sealed unsafe class StrictTlsClient : IDisposable
             }
         }
     }
+
+    /// <summary>A TCP half-close under the TLS stream: the FIN goes, with no close_notify ahead of it.</summary>
+    public void ShutdownSend() => _socket.Shutdown(SocketShutdown.Send);
 
     public void Write(ReadOnlySpan<byte> data)
     {
